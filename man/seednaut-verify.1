@@ -7,6 +7,8 @@ seednaut\-verify \- Verify the integrity of all chunks in snapshots
 \fBseednaut verify\fR <\fIPATH\fR> [\fISNAPSHOTS\fR] 
 .SH DESCRIPTION
 Verify the integrity of all chunks in snapshots
+.PP
+Exits with a non\-zero status if any chunk is missing or corrupted. When no snapshot indices are given, corrupted or unreadable snapshots and file snapshots that cannot be decrypted with the given mnemonic also count as errors. App snapshots made with a different mnemonic (e.g. by another device) are skipped.
 .SH OPTIONS
 .TP
 <\fIPATH\fR>

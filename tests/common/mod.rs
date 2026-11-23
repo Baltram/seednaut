@@ -291,15 +291,14 @@ impl FileRepoWriter {
 
     /// Encrypts and writes the snapshot as `<time_start>.SeedSnap`.
     pub fn write_snapshot(&self, snapshot: &BackupSnapshot) -> PathBuf {
-        let timestamp = snapshot.time_start as u64;
+        self.write_snapshot_bytes(snapshot.time_start as u64, &snapshot.encode_to_vec())
+    }
+
+    /// Encrypts arbitrary bytes as the snapshot `<timestamp>.SeedSnap`.
+    pub fn write_snapshot_bytes(&self, timestamp: u64, plaintext: &[u8]) -> PathBuf {
         let mut ad = vec![FILE_BACKUP_VERSION, 0x01];
         ad.extend_from_slice(&timestamp.to_be_bytes());
-        let ciphertext = encrypt(
-            &*self.aead,
-            FILE_BACKUP_VERSION,
-            &ad,
-            &snapshot.encode_to_vec(),
-        );
+        let ciphertext = encrypt(&*self.aead, FILE_BACKUP_VERSION, &ad, plaintext);
         let path = self.dir.join(format!("{timestamp}.SeedSnap"));
         fs::write(&path, ciphertext).unwrap();
         path
@@ -573,6 +572,40 @@ impl Fixture {
     pub fn out_dir(&self, name: &str) -> PathBuf {
         self.temp.path().join(name)
     }
+}
+
+/// Writes an app snapshot without packages into its own repo, e.g. to
+/// simulate another device's backup in the same folder.
+pub fn write_minimal_app_snapshot(
+    root: &Path,
+    repo_id: &str,
+    mnemonic: &str,
+    time: u64,
+) -> PathBuf {
+    let repo = AppRepoWriter::new(root, repo_id, &Keys::from_mnemonic(mnemonic));
+    repo.write_snapshot(AppSnapshot {
+        version: 2,
+        token: time,
+        name: "Other Phone".into(),
+        ..Default::default()
+    })
+}
+
+/// Writes a file snapshot without files into a repo, e.g. to simulate
+/// another device's backup (or a leftover from an old key) in the same folder.
+pub fn write_minimal_file_snapshot(
+    root: &Path,
+    repo_id: &str,
+    mnemonic: &str,
+    time: i64,
+) -> PathBuf {
+    let repo = FileRepoWriter::new(root, repo_id, &Keys::from_mnemonic(mnemonic));
+    repo.write_snapshot(&BackupSnapshot {
+        name: "Other Phone".into(),
+        time_start: time,
+        time_end: time + 1000,
+        ..Default::default()
+    })
 }
 
 /// Builds a SQLite database with a Seedvault-like `kv_entry` table.

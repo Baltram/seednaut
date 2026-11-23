@@ -7,26 +7,7 @@ use std::path::{self, PathBuf};
 
 /// Lists the given snapshots, showing their timestamp, type, name, and location.
 pub fn list_snapshots(ctx: &AppContext, selector: &SnapshotSelector) -> Result<()> {
-    if ctx.snapshots.is_empty() {
-        println!("No snapshots found.");
-        return Ok(());
-    }
-
-    let snapshots_to_show: Vec<&SnapshotInfo> = if selector.snapshots.is_empty() {
-        ctx.snapshots.iter().collect()
-    } else {
-        ctx.snapshots
-            .iter()
-            .filter(|s| selector.snapshots.contains(&s.index))
-            .collect()
-    };
-
-    if snapshots_to_show.is_empty() {
-        if !selector.snapshots.is_empty() {
-            println!("No snapshots found matching the given indices.");
-        }
-        return Ok(());
-    }
+    let snapshots_to_show: Vec<&SnapshotInfo> = ctx.select_snapshots(&selector.snapshots)?;
 
     for s in &snapshots_to_show {
         let ts_str = crate::util::date::format_display(s.timestamp);

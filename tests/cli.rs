@@ -367,3 +367,266 @@ fn extract_fails_on_corrupted_chunk() {
     let files = find_subdir(&out, "2_files_");
     assert!(files.join(native("Documents/notes.txt")).is_file());
 }
+
+// ── loading snapshots and exit codes ────────────────────────────────────────
+
+const ALL_COMMANDS: &[&str] = &["list", "inspect", "verify", "extract"];
+
+/// Runs `command` on `path`, adding a fresh `--out` dir for extract.
+fn run_any(fx: &Fixture, command: &str, path: &Path, extra: &[&str], mnemonic: &str) -> RunResult {
+    let out = fx.out_dir(&format!("out-{command}"));
+    let mut args = extra.to_vec();
+    if command == "extract" {
+        args.extend(["--out", out.to_str().unwrap()]);
+    }
+    run_cmd(command, path, &args, mnemonic)
+}
+
+#[test]
+fn wrong_mnemonic_fails_all_commands() {
+    let fx = Fixture::standard();
+    for command in ALL_COMMANDS {
+        let r = run_any(&fx, command, &fx.root, &[], OTHER_MNEMONIC);
+        assert!(!r.success(), "{command}: {r:?}");
+        assert!(
+            r.stderr
+                .contains("No snapshots could be decrypted. The mnemonic may be incorrect."),
+            "{command}: {r:?}"
+        );
+    }
+}
+
+#[test]
+fn folder_without_snapshots_fails_all_commands() {
+    let fx = Fixture::standard();
+    let empty = fx.out_dir("empty");
+    fs::create_dir_all(&empty).unwrap();
+    for command in ALL_COMMANDS {
+        let r = run_any(&fx, command, &empty, &[], MNEMONIC);
+        assert!(!r.success(), "{command}: {r:?}");
+        assert!(
+            r.stderr.contains("No supported Seedvault snapshots found"),
+            "{command}: {r:?}"
+        );
+    }
+}
+
+#[test]
+fn unknown_snapshot_index_fails_all_commands() {
+    let fx = Fixture::standard();
+    for command in ALL_COMMANDS {
+        for indices in [&["99"][..], &["1", "99"][..]] {
+            let r = run_any(&fx, command, &fx.root, indices, MNEMONIC);
+            assert!(!r.success(), "{command} {indices:?}: {r:?}");
+            assert!(
+                r.stderr
+                    .contains("Snapshot 99 does not exist (available: 1-2)"),
+                "{command} {indices:?}: {r:?}"
+            );
+        }
+    }
+    assert!(!fx.out_dir("out-extract").exists(), "extract wrote output");
+}
+
+const HINT: &str = "If one is from another device, verify your own device's folder instead.";
+const LOAD_FAILURES: &str = "snapshot(s) could not be loaded (see warnings above)";
+const UNDECRYPTABLE: &str =
+    "could not be decrypted (corrupted, or encrypted with a different mnemonic)";
+
+/// Overwrites the version byte at the start of a repo file.
+fn set_version_byte(path: &Path, version: u8) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes[0] = version;
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn corrupted_app_snapshot_fails_verify_only() {
+    let fx = Fixture::standard();
+    corrupt(&fx.app_snapshot);
+    let line = format!(
+        "{}: corrupted (file content does not match its name",
+        fx.app_snapshot.display()
+    );
+
+    for command in ["list", "inspect", "extract"] {
+        let r = run_any(&fx, command, &fx.root, &[], MNEMONIC);
+        assert!(r.success(), "{command}: {r:?}");
+        assert!(r.stderr.contains(&line), "{command}: {r:?}");
+    }
+
+    let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
+    assert!(!r.success(), "{r:?}");
+    assert!(r.stdout.contains(&format!("1 {LOAD_FAILURES}")), "{r:?}");
+    assert!(!r.stdout.contains(HINT), "{r:?}");
+
+    let r = run_cmd("verify", &fx.root, &["1"], MNEMONIC);
+    assert!(r.success(), "{r:?}");
+}
+
+#[test]
+fn undecryptable_file_snapshot_fails_verify_with_hint() {
+    let fx = Fixture::standard();
+    corrupt(&fx.file_snapshot);
+
+    let r = run_cmd("inspect", &fx.root, &[], MNEMONIC);
+    assert!(r.success(), "{r:?}");
+    assert!(r.stderr.contains(UNDECRYPTABLE), "{r:?}");
+
+    let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
+    assert!(!r.success(), "{r:?}");
+    assert!(r.stdout.contains(HINT), "{r:?}");
+}
+
+#[test]
+fn file_snapshot_with_damaged_header_is_reported_as_corrupted() {
+    let fx = Fixture::standard();
+    // Byte 0 is the version, byte 1 the encryption header length.
+    let mut bytes = fs::read(&fx.file_snapshot).unwrap();
+    bytes[1] ^= 0xff;
+    fs::write(&fx.file_snapshot, bytes).unwrap();
+
+    let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
+    assert!(!r.success(), "{r:?}");
+    assert!(
+        r.stderr.contains("corrupted (invalid encryption header)"),
+        "{r:?}"
+    );
+    assert!(!r.stdout.contains(HINT), "{r:?}");
+}
+
+#[test]
+fn file_snapshot_with_invalid_content_is_reported_as_corrupted() {
+    let fx = Fixture::standard();
+    let keys = Keys::from_mnemonic(MNEMONIC);
+    let repo = FileRepoWriter::new(&fx.root, FILE_REPO_ID, &keys);
+    // Decrypts fine, but is not a valid protobuf message.
+    let path = repo.write_snapshot_bytes(1_650_000_000_000, &[0xff; 16]);
+
+    let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
+    assert!(!r.success(), "{r:?}");
+    assert!(
+        r.stderr
+            .contains(&format!("{}: corrupted (", path.display())),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn unsupported_snapshot_version_fails_verify() {
+    let fx = Fixture::standard();
+    set_version_byte(&fx.file_snapshot, 1);
+
+    let r = run_cmd("list", &fx.root, &[], MNEMONIC);
+    assert!(r.success(), "{r:?}");
+    let line = format!(
+        "{}: unsupported file snapshot version 1",
+        fx.file_snapshot.display()
+    );
+    assert!(r.stderr.contains(&line), "{r:?}");
+
+    let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
+    assert!(!r.success(), "{r:?}");
+}
+
+#[test]
+fn no_loadable_snapshot_fails_all_commands() {
+    let fx = Fixture::standard();
+    corrupt(&fx.app_snapshot);
+    set_version_byte(&fx.file_snapshot, 1);
+
+    for command in ALL_COMMANDS {
+        let r = run_any(&fx, command, &fx.root, &[], MNEMONIC);
+        assert!(!r.success(), "{command}: {r:?}");
+        assert!(
+            r.stderr.contains("No snapshots could be loaded."),
+            "{command}: {r:?}"
+        );
+        assert!(
+            r.stderr
+                .contains(&format!("{}: ", fx.app_snapshot.display())),
+            "{r:?}"
+        );
+        assert!(
+            r.stderr
+                .contains(&format!("{}: ", fx.file_snapshot.display())),
+            "{r:?}"
+        );
+    }
+}
+
+#[test]
+fn app_snapshot_from_other_mnemonic_is_skipped() {
+    let fx = Fixture::standard();
+    let other_repo = "b1".repeat(32);
+    write_minimal_app_snapshot(&fx.root, &other_repo, OTHER_MNEMONIC, 1_800_000_000_000);
+
+    for command in ALL_COMMANDS {
+        let r = run_any(&fx, command, &fx.root, &[], MNEMONIC);
+        assert!(r.success(), "{command}: {r:?}");
+        assert!(
+            r.stderr
+                .contains("Skipped 1 snapshot(s) encrypted with a different mnemonic."),
+            "{command}: {r:?}"
+        );
+        assert!(!r.stderr.contains("Warning"), "{command}: {r:?}");
+        if *command == "verify" {
+            assert!(r.stdout.contains("Verification successful"), "{r:?}");
+        }
+    }
+}
+
+#[test]
+fn file_snapshot_from_other_mnemonic_fails_verify_of_all_snapshots() {
+    let fx = Fixture::standard();
+    for repo in ["b1b1b1b1b1b1b1b1", FILE_REPO_ID] {
+        let other = write_minimal_file_snapshot(&fx.root, repo, OTHER_MNEMONIC, 1_650_000_000_000);
+        let line = format!("{}: {UNDECRYPTABLE}", other.display());
+
+        let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
+        assert!(!r.success(), "{repo}: {r:?}");
+        assert!(r.stdout.contains(HINT), "{repo}: {r:?}");
+
+        let r = run_cmd("verify", &fx.root, &["1", "2"], MNEMONIC);
+        assert!(r.success(), "{repo}: {r:?}");
+        let r = run_cmd("list", &fx.root, &[], MNEMONIC);
+        assert!(r.success(), "{repo}: {r:?}");
+        assert!(r.stderr.contains(&line), "{repo}: {r:?}");
+
+        fs::remove_file(other).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_folder_fails_verify_only_if_it_can_hold_snapshots() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::standard();
+    let lost_found = fx.root.join("lost+found");
+    fs::create_dir(&lost_found).unwrap();
+    let repo = fx.file_snapshot.parent().unwrap().to_path_buf();
+    let set_mode =
+        |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+
+    set_mode(&lost_found, 0o000);
+    if fs::read_dir(&lost_found).is_ok() {
+        eprintln!("skipped: permissions are not enforced (running as root?)");
+        set_mode(&lost_found, 0o755);
+        return;
+    }
+    let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
+    assert!(r.success(), "unrelated folder should be ignored: {r:?}");
+
+    set_mode(&repo, 0o000);
+    let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
+    set_mode(&repo, 0o755);
+    set_mode(&lost_found, 0o755);
+    assert!(!r.success(), "{r:?}");
+    assert!(
+        r.stderr
+            .contains(&format!("{}: could not be read", repo.display())),
+        "{r:?}"
+    );
+    assert!(r.stdout.contains(&format!("1 {LOAD_FAILURES}")), "{r:?}");
+}

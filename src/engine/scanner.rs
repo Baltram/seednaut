@@ -1,19 +1,106 @@
 use crate::engine::crypto::{DerivedKeys, create_streaming_aead};
-use crate::engine::decrypt::{RepoFileType, decrypt_and_decompress};
+use crate::engine::decrypt::{DecryptError, RepoFileType, decrypt_and_decompress};
 use crate::engine::types::{RawSnapshot, SnapshotInfo, pb};
 use anyhow::Result;
 use prost::Message;
 use regex::Regex;
-use std::path::Path;
+use std::ffi::OsStr;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 const APP_REPO_PATTERN: &str = r"^[a-f0-9]{64}$";
 const FILE_REPO_PATTERN: &str = r"^[a-f0-9]{16}\.sv$";
 
+/// Why a snapshot file (or part of the backup folder) could not be loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// An intact snapshot encrypted with a different mnemonic, e.g. from
+    /// another device. Only provable for app snapshots, whose file name is
+    /// the hash of their content.
+    DifferentKey,
+    /// Either encrypted with a different mnemonic or damaged at the start;
+    /// the two cannot be told apart (file snapshots).
+    DifferentKeyOrCorrupted,
+    /// Damaged: altered content, invalid structure, or failed partway through.
+    Corrupted,
+    /// A format version this tool does not support.
+    Unsupported,
+    /// Could not be read from disk, or a backup folder could not be scanned.
+    Unreadable,
+}
+
+impl FailureKind {
+    /// True if the failure may be caused by a mnemonic that doesn't match.
+    pub fn is_key_related(self) -> bool {
+        matches!(self, Self::DifferentKey | Self::DifferentKeyOrCorrupted)
+    }
+}
+
+/// A snapshot file (or folder) that discovery could not load.
+#[derive(Debug, Clone)]
+pub struct DiscoveryFailure {
+    pub path: PathBuf,
+    pub kind: FailureKind,
+    pub detail: String,
+}
+
+impl fmt::Display for DiscoveryFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let path = self.path.display();
+        match self.kind {
+            // The decryption error adds nothing to these.
+            FailureKind::DifferentKey => {
+                write!(f, "{path}: encrypted with a different mnemonic")
+            }
+            FailureKind::DifferentKeyOrCorrupted => write!(
+                f,
+                "{path}: could not be decrypted (corrupted, or encrypted with a different mnemonic)"
+            ),
+            FailureKind::Corrupted => write!(f, "{path}: corrupted ({})", self.detail),
+            FailureKind::Unsupported => write!(f, "{path}: {}", self.detail),
+            FailureKind::Unreadable => write!(f, "{path}: could not be read ({})", self.detail),
+        }
+    }
+}
+
 /// Result of snapshot discovery, including any failures encountered.
 pub struct DiscoveryResult {
     pub snapshots: Vec<SnapshotInfo>,
-    pub failed: Vec<String>,
+    pub failed: Vec<DiscoveryFailure>,
+}
+
+/// Classifies a decryption error of a snapshot file.
+fn classify(error: &DecryptError, file_type: RepoFileType) -> FailureKind {
+    match error {
+        DecryptError::Io(_) => FailureKind::Unreadable,
+        // App snapshots pass the content-hash check before decryption, so an
+        // authentication failure means the file is intact but uses another key.
+        DecryptError::Authentication => match file_type {
+            RepoFileType::AppSnapshot => FailureKind::DifferentKey,
+            _ => FailureKind::DifferentKeyOrCorrupted,
+        },
+        DecryptError::UnsupportedVersion(_) => FailureKind::Unsupported,
+        DecryptError::HashMismatch { .. }
+        | DecryptError::Malformed(_)
+        | DecryptError::LaterSegment
+        | DecryptError::InvalidPayload(_) => FailureKind::Corrupted,
+    }
+}
+
+/// True if a folder scan error at `path` can hide snapshots: the input path
+/// itself, a backup folder, a repo folder, or anything inside a repo folder.
+/// Errors elsewhere (e.g. `lost+found` on a USB drive) are ignored.
+fn is_relevant_scan_error(path: &Path, input_path: &Path, repo_regexes: &[&Regex]) -> bool {
+    let is_repo = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| repo_regexes.iter().any(|r| r.is_match(n)))
+    };
+    path == input_path
+        || path.file_name() == Some(OsStr::new(".SeedVaultAndroidBackup"))
+        || is_repo(path)
+        || path.parent().is_some_and(is_repo)
 }
 
 /// Scans the input path for app and file snapshots, decrypts them, and returns them sorted by time.
@@ -30,7 +117,31 @@ pub fn discover_snapshots(
     let mut found_snapshots = Vec::new();
     let mut failures = Vec::new();
 
-    for entry in WalkDir::new(input_path).into_iter().filter_map(|e| e.ok()) {
+    let mut fail = |path: &Path, kind: FailureKind, detail: String| {
+        failures.push(DiscoveryFailure {
+            path: path.to_path_buf(),
+            kind,
+            detail,
+        });
+    };
+
+    for entry in WalkDir::new(input_path) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                let path = e.path().unwrap_or(input_path).to_path_buf();
+                if !is_relevant_scan_error(&path, input_path, &[&app_repo_regex, &file_repo_regex])
+                {
+                    continue;
+                }
+                let detail = e
+                    .io_error()
+                    .map(|io| io.to_string())
+                    .unwrap_or_else(|| e.to_string());
+                fail(&path, FailureKind::Unreadable, detail);
+                continue;
+            }
+        };
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -54,7 +165,8 @@ pub fn discover_snapshots(
 
         // Identify snapshot files by extension + parent directory naming convention.
         if file_name.ends_with(".snapshot") && app_repo_regex.is_match(parent_dir_name) {
-            match decrypt_and_decompress(path, &*app_aead, RepoFileType::AppSnapshot) {
+            let file_type = RepoFileType::AppSnapshot;
+            match decrypt_and_decompress(path, &*app_aead, file_type) {
                 Ok(decrypted_bytes) => {
                     match pb::seedvault::Snapshot::decode(decrypted_bytes.as_slice()) {
                         Ok(snapshot) => {
@@ -69,10 +181,10 @@ pub fn discover_snapshots(
                             };
                             found_snapshots.push(info);
                         }
-                        Err(e) => failures.push(format!("{}: {}", path.display(), e)),
+                        Err(e) => fail(path, FailureKind::Corrupted, e.to_string()),
                     }
                 }
-                Err(e) => failures.push(format!("{}: {}", path.display(), e)),
+                Err(e) => fail(path, classify(&e, file_type), e.to_string()),
             }
         } else if file_name.ends_with(".SeedSnap")
             && file_repo_regex.is_match(parent_dir_name)
@@ -95,10 +207,10 @@ pub fn discover_snapshots(
                             };
                             found_snapshots.push(info);
                         }
-                        Err(e) => failures.push(format!("{}: {}", path.display(), e)),
+                        Err(e) => fail(path, FailureKind::Corrupted, e.to_string()),
                     }
                 }
-                Err(e) => failures.push(format!("{}: {}", path.display(), e)),
+                Err(e) => fail(path, classify(&e, file_type), e.to_string()),
             }
         }
     }
@@ -109,6 +221,8 @@ pub fn discover_snapshots(
     for (i, s) in found_snapshots.iter_mut().enumerate() {
         s.index = (i + 1) as u32;
     }
+
+    failures.sort_by(|a, b| a.path.cmp(&b.path));
 
     Ok(DiscoveryResult {
         snapshots: found_snapshots,

@@ -32,6 +32,13 @@ pub enum Command {
     #[command(arg_required_else_help = true)]
     Inspect(SnapshotSelector),
     /// Verify the integrity of all chunks in snapshots
+    ///
+    /// Exits with a non-zero status if any chunk is missing or corrupted. When
+    /// no snapshot indices are given, corrupted or unreadable snapshots and file
+    /// snapshots that cannot be decrypted with the given mnemonic also count as
+    /// errors.
+    /// App snapshots made with a different mnemonic (e.g. by another device)
+    /// are skipped.
     #[command(arg_required_else_help = true)]
     Verify(SnapshotSelector),
     /// Extract files and data from snapshots

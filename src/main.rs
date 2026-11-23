@@ -71,10 +71,6 @@ fn run_command_mode(cli: Cli) -> Result<()> {
 
     let context = init_context(input_path)?;
 
-    if context.snapshots.is_empty() {
-        return Ok(());
-    }
-
     match cli.command {
         Command::List(selector) => list_snapshots(&context, &selector),
         Command::Inspect(selector) => inspect_snapshots(&context, &selector),
@@ -98,12 +94,7 @@ fn run_interactive_mode(initial_path: Option<PathBuf>) -> Result<()> {
     };
 
     let context = match init_context(input_path) {
-        Ok(ctx) => {
-            if ctx.snapshots.is_empty() {
-                return Ok(());
-            }
-            ctx
-        }
+        Ok(ctx) => ctx,
         Err(e) => {
             eprintln!("\nError during initialization: {}", e);
             eprintln!("Please check your mnemonic and the input path.");
@@ -273,11 +264,12 @@ fn prompt_for_snapshot_selection(
         println!("No snapshots selected.");
         Ok(None)
     } else {
+        // Empty indices select all snapshots, as on the command line.
         let indices: Vec<u32> = if selected_options
             .iter()
             .any(|selected| selected == ALL_SNAPSHOTS_OPTION)
         {
-            context.snapshots.iter().map(|s| s.index).collect()
+            Vec::new()
         } else {
             selected_options
                 .iter()

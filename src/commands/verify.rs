@@ -1,6 +1,7 @@
 use crate::AppContext;
 use crate::cli::SnapshotSelector;
 use crate::engine::fetcher::{AppChunkFetcher, ChunkFetcher, FileChunkFetcher};
+use crate::engine::scanner::FailureKind;
 use crate::engine::types::pb::{calyxos as pb_calyxos, seedvault as pb_seedvault};
 use crate::engine::types::{AppChunkId, FileChunkId, RawSnapshot, SnapshotInfo};
 use crate::ui::style;
@@ -18,19 +19,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Verifies all chunks in the given snapshots are readable and cryptographically valid.
 /// Uses a Rayon thread pool for parallelism across files/packages.
 ///
+/// When all snapshots are selected, snapshot files that could not be loaded
+/// count as errors too, except those provably made with a different mnemonic.
+///
 /// Note: verification checks integrity of individual chunks; it does not validate
 /// semantic correctness of the snapshot data.
 pub fn verify_snapshots(ctx: &AppContext, selector: &SnapshotSelector) -> Result<()> {
-    let snapshots_to_process = ctx
-        .snapshots
-        .iter()
-        .filter(|s| selector.snapshots.is_empty() || selector.snapshots.contains(&s.index))
-        .collect::<Vec<_>>();
-
-    if snapshots_to_process.is_empty() {
-        println!("No snapshots selected or found for verification.");
-        return Ok(());
-    }
+    let snapshots_to_process = ctx.select_snapshots(&selector.snapshots)?;
+    let load_failures: Vec<_> = if selector.snapshots.is_empty() {
+        ctx.discovery_failures
+            .iter()
+            .filter(|f| f.kind != FailureKind::DifferentKey)
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     println!("Verifying {} snapshot(s)...", snapshots_to_process.len());
     let multi_progress = MultiProgress::new();
@@ -58,6 +61,20 @@ pub fn verify_snapshots(ctx: &AppContext, selector: &SnapshotSelector) -> Result
             ));
         } else {
             pb.finish_with_message(format!("Snapshot {} ({}) - OK", s_info.index, s_info.name));
+        }
+    }
+
+    if !load_failures.is_empty() {
+        total_errors += load_failures.len();
+        println!(
+            "\n{} snapshot(s) could not be loaded (see warnings above).",
+            load_failures.len()
+        );
+        if load_failures
+            .iter()
+            .any(|f| f.kind == FailureKind::DifferentKeyOrCorrupted)
+        {
+            println!("If one is from another device, verify your own device's folder instead.");
         }
     }
 

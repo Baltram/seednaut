@@ -67,26 +67,7 @@ fn inspect_file_snapshot(file_snapshot: &FileSnapshot) {
 
 /// Inspects the given snapshots, listing their contained apps or files.
 pub fn inspect_snapshots(ctx: &AppContext, selector: &SnapshotSelector) -> Result<()> {
-    if ctx.snapshots.is_empty() {
-        println!("No snapshots found to inspect.");
-        return Ok(());
-    }
-
-    let snapshots_to_inspect: Vec<&SnapshotInfo> = if selector.snapshots.is_empty() {
-        ctx.snapshots.iter().collect()
-    } else {
-        ctx.snapshots
-            .iter()
-            .filter(|s| selector.snapshots.contains(&s.index))
-            .collect()
-    };
-
-    if snapshots_to_inspect.is_empty() {
-        if !selector.snapshots.is_empty() {
-            println!("No snapshots found matching the given indices.");
-        }
-        return Ok(());
-    }
+    let snapshots_to_inspect: Vec<&SnapshotInfo> = ctx.select_snapshots(&selector.snapshots)?;
 
     for (i, s) in snapshots_to_inspect.iter().enumerate() {
         if i > 0 {

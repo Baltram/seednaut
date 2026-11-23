@@ -29,18 +29,7 @@ fn ms_to_filetime(ms: i64) -> filetime::FileTime {
 /// Extracts data from selected snapshots into the output directory,
 /// optionally filtering by regex pattern and enabling export mode.
 pub fn extract_snapshots(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
-    let snapshots_to_process = ctx
-        .snapshots
-        .iter()
-        .filter(|s| {
-            args.selector.snapshots.is_empty() || args.selector.snapshots.contains(&s.index)
-        })
-        .collect::<Vec<_>>();
-
-    if snapshots_to_process.is_empty() {
-        println!("No snapshots selected or found for extraction.");
-        return Ok(());
-    }
+    let snapshots_to_process = ctx.select_snapshots(&args.selector.snapshots)?;
 
     if args.out_dir.exists() && !args.out_dir.is_dir() {
         bail!(
