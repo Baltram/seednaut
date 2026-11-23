@@ -116,18 +116,31 @@ mod tests {
         }
     }
 
+    /// Known-answer test for the full derivation chain: BIP39 seed (empty
+    /// passphrase) -> main key (seed bytes 32..64) -> HKDF-Expand per key.
+    ///
+    /// The expected values were computed independently of this code (Python
+    /// `hashlib.pbkdf2_hmac` + HMAC-based HKDF-Expand). These keys must never
+    /// change: any difference means existing backups can no longer be decrypted.
     #[test]
-    fn test_derive_keys_deterministic() {
-        // Use a fixed mnemonic for reproducibility
+    fn test_derive_keys_known_answer() {
         let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
         let mnemonic = Mnemonic::parse_in(Language::English, phrase).unwrap();
 
-        let keys1 = derive_keys(&mnemonic).unwrap();
-        let keys2 = derive_keys(&mnemonic).unwrap();
+        let keys = derive_keys(&mnemonic).unwrap();
 
-        assert_eq!(keys1.app_stream_key, keys2.app_stream_key);
-        assert_eq!(keys1.file_stream_key, keys2.file_stream_key);
-        assert_eq!(keys1.chunk_id_key, keys2.chunk_id_key);
+        assert_eq!(
+            hex::encode(keys.app_stream_key),
+            "2a29074601b911d8141dc32b3319d1480b20d0ec5dc72c81acb2c1297b33522a"
+        );
+        assert_eq!(
+            hex::encode(keys.file_stream_key),
+            "f829d989b441d8c26b22613927085f420f32cacfb3d82655030be0963bf522f4"
+        );
+        assert_eq!(
+            hex::encode(keys.chunk_id_key),
+            "0b53f1e628f39259bce8c1fcec743abe2272a93c24845f0d08a84a44fca73f37"
+        );
     }
 
     #[test]
