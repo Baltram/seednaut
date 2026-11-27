@@ -41,7 +41,7 @@ fn cmd_proto() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut config = prost_build::Config::new();
 
-    config.disable_comments(&["."]);
+    config.disable_comments(["."]);
     config.file_descriptor_set_path(out_dir.join("descriptor.bin"));
     config.out_dir(&out_dir);
 
@@ -86,7 +86,7 @@ fn cmd_man() -> Result<(), Box<dyn std::error::Error>> {
         for entry in std::fs::read_dir(&man_dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().map_or(false, |ext| ext == "1") {
+            if path.extension().is_some_and(|ext| ext == "1") {
                 std::fs::remove_file(&path)?;
             }
         }
@@ -98,7 +98,7 @@ fn cmd_man() -> Result<(), Box<dyn std::error::Error>> {
     for entry in std::fs::read_dir(&man_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().map_or(false, |ext| ext == "1") {
+        if path.extension().is_some_and(|ext| ext == "1") {
             let content = std::fs::read_to_string(&path)?;
             let content = content.replace(".SH EXTRA\n", ".SH EXAMPLES\n");
             std::fs::write(&path, content)?;

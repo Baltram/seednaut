@@ -68,7 +68,7 @@ pub struct ExtractArgs {
     pub out_dir: PathBuf,
 
     /// Regex to filter packages or file paths for extraction
-    #[arg(short = 'm', long = "match")]
+    #[arg(short = 'm', long = "match", value_name = "REGEX")]
     pub pattern_str: Option<String>,
 
     /// Unpack archives (.tar) and convert databases (.db) to a readable format

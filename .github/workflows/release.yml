@@ -9,6 +9,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  audit:
+    uses: ./.github/workflows/audit.yml
+
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -72,7 +78,7 @@ jobs:
 
   publish:
     name: Publish Release
-    needs: build
+    needs: [ci, audit, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
