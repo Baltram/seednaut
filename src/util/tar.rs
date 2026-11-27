@@ -18,8 +18,13 @@ use super::path::PathMapper;
 /// If an entry starts with `apps/<package_name>/`, that prefix is stripped so
 /// files are written directly under `out_dir`.
 ///
-/// Existing destination files may be overwritten.
-pub fn safe_extract_tar(reader: impl io::Read, out_dir: &Path, package_name: &str) -> Result<()> {
+/// Existing destination files may be overwritten. Warnings are passed to `warn`.
+pub fn safe_extract_tar(
+    reader: impl io::Read,
+    out_dir: &Path,
+    package_name: &str,
+    warn: &dyn Fn(&str),
+) -> Result<()> {
     fs::create_dir_all(out_dir).context("Failed to create output directory for tar extraction")?;
 
     let mut archive = Archive::new(reader);
@@ -46,21 +51,21 @@ pub fn safe_extract_tar(reader: impl io::Read, out_dir: &Path, package_name: &st
         let dest_path = match mapper.resolve_entry_path(clean_path, out_dir) {
             Ok((p, renamed)) => {
                 if renamed {
-                    eprintln!(
+                    warn(&format!(
                         "Warning: Renamed archive entry for host compatibility: \
                          original='{}' -> extracted='{}'",
                         clean_path.display(),
                         p.strip_prefix(out_dir).unwrap_or(&p).display(),
-                    );
+                    ));
                 }
                 p
             }
             Err(e) => {
-                eprintln!(
+                warn(&format!(
                     "Warning: Skipping tar entry '{}': {:#}",
                     entry_path.display(),
                     e
-                );
+                ));
                 continue;
             }
         };
@@ -90,7 +95,7 @@ pub fn safe_extract_tar(reader: impl io::Read, out_dir: &Path, package_name: &st
                 let mut out = File::create(&dest_path)
                     .with_context(|| format!("Failed to create file '{}'", dest_path.display()))?;
                 io::copy(&mut entry, &mut out).with_context(|| {
-                    format!("Failed to write tar entry to '{}'", dest_path.display())
+                    format!("Failed to extract tar entry to '{}'", dest_path.display())
                 })?;
                 drop(out);
                 if let Ok(mtime) = entry.header().mtime()
@@ -125,10 +130,10 @@ pub fn safe_extract_tar(reader: impl io::Read, out_dir: &Path, package_name: &st
                         }
                     });
                 let Some(link_target) = link_target else {
-                    eprintln!(
+                    warn(&format!(
                         "Warning: Skipping symlink '{}' with empty target",
                         entry_path.display()
-                    );
+                    ));
                     continue;
                 };
                 match super::path::validate_relative_path(&link_target) {
@@ -157,21 +162,21 @@ pub fn safe_extract_tar(reader: impl io::Read, out_dir: &Path, package_name: &st
                         }
                     }
                     Err(e) => {
-                        eprintln!(
+                        warn(&format!(
                             "Warning: Skipping symlink '{}' with unsafe target '{}': {:#}",
                             entry_path.display(),
                             link_target.display(),
                             e
-                        );
+                        ));
                     }
                 }
             }
             _ => {
-                eprintln!(
+                warn(&format!(
                     "Warning: Skipping unsupported tar entry type '{:?}' for '{}'",
                     entry.header().entry_type(),
                     entry_path.display()
-                );
+                ));
             }
         }
     }
@@ -289,7 +294,7 @@ mod tests {
         let out_dir = tmp.path().join("out");
         let tar_data = build_tar(&[("apps/com.example/foo.txt", b"hello", "file")]);
 
-        safe_extract_tar(tar_data.as_slice(), &out_dir, "com.example").unwrap();
+        safe_extract_tar(tar_data.as_slice(), &out_dir, "com.example", &|_| {}).unwrap();
 
         let extracted = out_dir.join("foo.txt");
         assert!(extracted.is_file());
@@ -302,7 +307,7 @@ mod tests {
         let out_dir = tmp.path().join("out");
         let tar_data = build_tar(&[("apps/com.example/sub/dir/deep.txt", b"nested", "file")]);
 
-        safe_extract_tar(tar_data.as_slice(), &out_dir, "com.example").unwrap();
+        safe_extract_tar(tar_data.as_slice(), &out_dir, "com.example", &|_| {}).unwrap();
 
         let extracted = out_dir.join("sub/dir/deep.txt");
         assert!(extracted.is_file());
@@ -319,7 +324,7 @@ mod tests {
             ("apps/com.example/link.txt", b"real.txt", "symlink"),
         ]);
 
-        safe_extract_tar(tar_data.as_slice(), &out_dir, "com.example").unwrap();
+        safe_extract_tar(tar_data.as_slice(), &out_dir, "com.example", &|_| {}).unwrap();
 
         assert!(out_dir.join("real.txt").is_file());
         let link = out_dir.join("link.txt");
@@ -333,7 +338,7 @@ mod tests {
         let out_dir = tmp.path().join("out");
         let tar_data = build_tar(&[("apps/com.example/badlink.txt", b"/etc/passwd", "symlink")]);
 
-        safe_extract_tar(tar_data.as_slice(), &out_dir, "com.example").unwrap();
+        safe_extract_tar(tar_data.as_slice(), &out_dir, "com.example", &|_| {}).unwrap();
 
         assert!(!out_dir.join("badlink.txt").exists());
     }
@@ -348,7 +353,7 @@ mod tests {
             "symlink",
         )]);
 
-        safe_extract_tar(tar_data.as_slice(), &out_dir, "com.example").unwrap();
+        safe_extract_tar(tar_data.as_slice(), &out_dir, "com.example", &|_| {}).unwrap();
 
         assert!(!out_dir.join("badlink.txt").exists());
     }
@@ -362,7 +367,7 @@ mod tests {
             ("apps/com.example/subdir/file.txt", b"inside", "file"),
         ]);
 
-        safe_extract_tar(tar_data.as_slice(), &out_dir, "com.example").unwrap();
+        safe_extract_tar(tar_data.as_slice(), &out_dir, "com.example", &|_| {}).unwrap();
 
         assert!(out_dir.join("subdir").is_dir());
         assert!(out_dir.join("subdir/file.txt").is_file());
@@ -378,7 +383,7 @@ mod tests {
             ("apps/com.example/foo/", b"", "dir"),
             ("apps/com.example/foo/inside.txt", b"first", "file"),
         ]);
-        safe_extract_tar(tar_data1.as_slice(), &out_dir, "com.example").unwrap();
+        safe_extract_tar(tar_data1.as_slice(), &out_dir, "com.example", &|_| {}).unwrap();
         assert!(out_dir.join("foo").is_dir());
         assert_eq!(
             fs::read_to_string(out_dir.join("foo/inside.txt")).unwrap(),
@@ -387,7 +392,7 @@ mod tests {
 
         // Second pass: extract a regular file named "foo" — should remove the dir
         let tar_data2 = build_tar(&[("apps/com.example/foo", b"replaced", "file")]);
-        safe_extract_tar(tar_data2.as_slice(), &out_dir, "com.example").unwrap();
+        safe_extract_tar(tar_data2.as_slice(), &out_dir, "com.example", &|_| {}).unwrap();
         assert!(out_dir.join("foo").is_file());
         assert_eq!(fs::read_to_string(out_dir.join("foo")).unwrap(), "replaced");
     }
@@ -428,7 +433,7 @@ mod tests {
             builder.finish().unwrap();
         }
 
-        safe_extract_tar(buf.as_slice(), &out_dir, "com.example").unwrap();
+        safe_extract_tar(buf.as_slice(), &out_dir, "com.example", &|_| {}).unwrap();
 
         let file_meta = fs::metadata(out_dir.join("hello.txt")).unwrap();
         assert_eq!(

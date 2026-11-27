@@ -45,13 +45,13 @@ impl RepoFileType<'_> {
 #[derive(Debug, Error)]
 pub enum DecryptError {
     /// The file could not be read from disk.
-    #[error("{0}")]
+    #[error(transparent)]
     Io(#[from] std::io::Error),
 
     /// The file name is the hash of its content, and they don't match.
     /// The file was altered or damaged after it was written.
-    #[error("file content does not match its name (expected hash {expected}, got {actual})")]
-    HashMismatch { expected: String, actual: String },
+    #[error("file content does not match its name (content hash {actual})")]
+    HashMismatch { actual: String },
 
     /// The file structure is invalid in a way a different key cannot cause
     /// (empty, invalid encryption header, too short).
@@ -140,7 +140,7 @@ pub fn decrypt_and_decompress(
             .to_lowercase();
         let actual = hex::encode(Sha256::digest(&encrypted_bytes));
         if actual != expected {
-            return Err(DecryptError::HashMismatch { expected, actual });
+            return Err(DecryptError::HashMismatch { actual });
         }
     }
 

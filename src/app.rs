@@ -69,7 +69,7 @@ fn report_failures(failures: &[DiscoveryFailure]) {
         .filter(|f| f.kind != FailureKind::DifferentKey)
         .collect();
     if !problems.is_empty() {
-        eprintln!("Warning: some snapshots could not be loaded:");
+        eprintln!("Some snapshots could not be loaded:");
         for f in problems {
             eprintln!("  - {f}");
         }

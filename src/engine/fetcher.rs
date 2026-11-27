@@ -1,5 +1,5 @@
 use crate::engine::crypto::{Key, create_streaming_aead};
-use crate::engine::decrypt::{RepoFileType, decrypt_and_decompress};
+use crate::engine::decrypt::{DecryptError, RepoFileType, decrypt_and_decompress};
 use crate::engine::types::{
     AppChunkId, BlobId, FileChunkId, pb::seedvault::snapshot::Blob as AppBlobMeta,
 };
@@ -8,9 +8,20 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tink_core::StreamingAead;
+
+/// Describes why a chunk file could not be read, telling missing files apart.
+fn chunk_error(error: DecryptError, path: &Path) -> anyhow::Error {
+    match &error {
+        DecryptError::Io(e) if e.kind() == ErrorKind::NotFound => {
+            anyhow!("Chunk file {} is missing", path.display())
+        }
+        _ => anyhow::Error::new(error).context(format!("Failed to read chunk {}", path.display())),
+    }
+}
 
 /// A trait for fetching chunks of data by ID.
 pub trait ChunkFetcher {
@@ -74,21 +85,14 @@ impl ChunkFetcher for AppChunkFetcher {
         let blob_path = self.repo_path.join(&blob_id_hex[..2]).join(&blob_id_hex);
 
         let decompressed_data =
-            decrypt_and_decompress(&blob_path, &*self.aead, RepoFileType::AppChunk).with_context(
-                || {
-                    format!(
-                        "Failed to decrypt chunk {}. The chunk file may be corrupted on disk.",
-                        blob_path.display()
-                    )
-                },
-            )?;
+            decrypt_and_decompress(&blob_path, &*self.aead, RepoFileType::AppChunk)
+                .map_err(|e| chunk_error(e, &blob_path))?;
 
         // Verify the SHA256 hash of decrypted content matches the requested chunk ID.
         let actual_hash = Sha256::digest(&decompressed_data);
         if actual_hash.as_slice() != chunk_id.0.as_bytes() {
             return Err(anyhow!(
-                "Content hash mismatch for chunk {}. Expected {}, got {}",
-                chunk_id_hex,
+                "Content hash mismatch for chunk {} (got {})",
                 chunk_id_hex,
                 hex::encode(actual_hash)
             ));
@@ -143,12 +147,7 @@ impl ChunkFetcher for FileChunkFetcher {
                 chunk_id: chunk_id.0.as_bytes(),
             },
         )
-        .with_context(|| {
-            format!(
-                "Failed to decrypt chunk {}. The chunk file may be corrupted on disk.",
-                chunk_path.display()
-            )
-        })?;
+        .map_err(|e| chunk_error(e, &chunk_path))?;
 
         // Verify HMAC of decrypted content matches the requested chunk ID.
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.chunk_id_key)
@@ -159,8 +158,7 @@ impl ChunkFetcher for FileChunkFetcher {
 
         if actual_hmac.as_slice() != chunk_id.0.as_bytes() {
             return Err(anyhow!(
-                "Content HMAC mismatch for chunk {}. Expected {}, got {}",
-                chunk_id_hex,
+                "Content HMAC mismatch for chunk {} (got {})",
                 chunk_id_hex,
                 hex::encode(actual_hmac)
             ));

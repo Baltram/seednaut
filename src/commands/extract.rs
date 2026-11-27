@@ -4,7 +4,7 @@ use crate::engine::fetcher::{AppChunkFetcher, ChunkFetcher, FileChunkFetcher};
 use crate::engine::reassembler;
 use crate::engine::types::pb::{calyxos as pb_calyxos, seedvault as pb_seedvault};
 use crate::engine::types::{AppChunkId, FileChunkId, RawSnapshot, SnapshotInfo, SnapshotType};
-use crate::ui::style;
+use crate::ui::{eprintln_above, println_above, style};
 use crate::util::{path as safe_path, sqlite, tar};
 
 use anyhow::{Context, Result, bail};
@@ -74,6 +74,10 @@ pub fn extract_snapshots(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
         let pb_main = multi_progress.add(ProgressBar::new(1));
         pb_main.set_style(style::snapshot_spinner());
         pb_main.set_message(format!("{} ({})", s_info.index, s_info.name));
+        let finish = |message: String| {
+            pb_main.finish_and_clear();
+            println_above(&multi_progress, &format!("Snapshot {message}"));
+        };
 
         let label = if type_str == "apps" {
             "package"
@@ -93,7 +97,7 @@ pub fn extract_snapshots(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
             ) {
                 Ok(result) => result,
                 Err(e) => {
-                    pb_main.finish_with_message(format!(
+                    finish(format!(
                         "{} ({}) - FAILED (setup error)",
                         s_info.index, s_info.name,
                     ));
@@ -114,7 +118,7 @@ pub fn extract_snapshots(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
             ) {
                 Ok(result) => result,
                 Err(e) => {
-                    pb_main.finish_with_message(format!(
+                    finish(format!(
                         "{} ({}) - FAILED (setup error)",
                         s_info.index, s_info.name,
                     ));
@@ -131,15 +135,15 @@ pub fn extract_snapshots(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
         all_errors.extend(snap_errors);
 
         if succeeded == 0 && failed_count == 0 && match_pattern.is_some() {
-            pb_main.finish_with_message(format!("{} ({}) - no matches", s_info.index, s_info.name));
+            finish(format!("{} ({}) - no matches", s_info.index, s_info.name));
         } else if failed_count > 0 {
             let s_plural = if succeeded == 1 { "" } else { "s" };
-            pb_main.finish_with_message(format!(
+            finish(format!(
                 "{} ({}) - {} {}{} extracted, {} failed to {}",
                 s_info.index, s_info.name, succeeded, label, s_plural, failed_count, dir_name,
             ));
         } else {
-            pb_main.finish_with_message(format!(
+            finish(format!(
                 "{} ({}) - {} {}{} extracted to {}",
                 s_info.index,
                 s_info.name,
@@ -152,10 +156,7 @@ pub fn extract_snapshots(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
     }
 
     if !all_errors.is_empty() {
-        eprintln!(
-            "\n{} error(s) occurred during extraction:",
-            all_errors.len()
-        );
+        eprintln!("\nErrors during extraction:");
         for err in &all_errors {
             eprintln!("  - {}", err);
         }
@@ -254,7 +255,8 @@ fn extract_app_snapshot(
                                 let data_dir = pkg_dir.join("full").join("data");
                                 let reader =
                                     reassembler::ReassemblingReader::new(fetcher, chunk_ids);
-                                tar::safe_extract_tar(reader, &data_dir, pkg_name)?;
+                                let warn = |w: &str| eprintln_above(mp, w);
+                                tar::safe_extract_tar(reader, &data_dir, pkg_name, &warn)?;
                             } else {
                                 let tar_path = pkg_dir.join("data.tar");
                                 let mut file = File::create(&tar_path)?;
@@ -453,13 +455,16 @@ fn extract_file_snapshot(
                 )
             })?;
         if renamed {
-            eprintln!(
-                "Warning: Renamed backup file for host compatibility: \
-                 original='{}' -> extracted='{}'",
-                file.relative_path.display(),
-                dest.strip_prefix(snapshot_out_dir)
-                    .unwrap_or(&dest)
-                    .display(),
+            eprintln_above(
+                mp,
+                &format!(
+                    "Warning: Renamed backup file for host compatibility: \
+                     original='{}' -> extracted='{}'",
+                    file.relative_path.display(),
+                    dest.strip_prefix(snapshot_out_dir)
+                        .unwrap_or(&dest)
+                        .display(),
+                ),
             );
         }
         file.dest_path = dest;
@@ -475,13 +480,16 @@ fn extract_file_snapshot(
                     )
                 })?;
             if renamed {
-                eprintln!(
-                    "Warning: Renamed backup file for host compatibility: \
-                     original='{}' -> extracted='{}'",
-                    file.relative_path.display(),
-                    dest.strip_prefix(snapshot_out_dir)
-                        .unwrap_or(&dest)
-                        .display(),
+                eprintln_above(
+                    mp,
+                    &format!(
+                        "Warning: Renamed backup file for host compatibility: \
+                         original='{}' -> extracted='{}'",
+                        file.relative_path.display(),
+                        dest.strip_prefix(snapshot_out_dir)
+                            .unwrap_or(&dest)
+                            .display(),
+                    ),
                 );
             }
             file.dest_path = dest;

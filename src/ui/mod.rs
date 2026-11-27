@@ -3,7 +3,27 @@ pub mod path;
 pub mod style;
 
 use console::Term;
+use indicatif::MultiProgress;
 use std::io::{Write, stdout};
+use std::time::Duration;
+
+/// Prints a line to stdout above the progress bars. Unlike
+/// `ProgressBar::println`, this also prints when the bars are hidden
+/// because the output is not a terminal.
+pub fn println_above(mp: &MultiProgress, line: &str) {
+    mp.suspend(|| println!("{line}"));
+}
+
+/// Like [`println_above`], but prints to stderr.
+pub fn eprintln_above(mp: &MultiProgress, line: &str) {
+    mp.suspend(|| eprintln!("{line}"));
+}
+
+/// Formats a duration as `HH:MM:SS`, like indicatif's `elapsed_precise`.
+pub fn format_elapsed(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
 
 /// Clears terminal content from the cursor position down and prints a newline.
 ///

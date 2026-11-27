@@ -106,7 +106,11 @@ fn verify_fails_on_corrupted_chunk() {
         let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
         assert!(!r.success(), "corrupted {label} not detected: {r:?}");
         assert!(
-            r.stdout.contains("Verification finished with"),
+            r.stderr.contains("  - ERROR: Verification failed for "),
+            "{label}: {r:?}"
+        );
+        assert!(
+            r.stderr.contains("Verification failed with "),
             "{label}: {r:?}"
         );
         assert!(
@@ -143,6 +147,54 @@ fn verify_selected_snapshot_ignores_others() {
     assert!(r.success(), "{r:?}");
     let r = run_cmd("verify", &fx.root, &["2"], MNEMONIC);
     assert!(!r.success(), "{r:?}");
+}
+
+/// Results and errors must also appear when the output is not a terminal
+/// (progress bars are hidden then).
+#[test]
+fn verify_reports_results_per_snapshot() {
+    let fx = Fixture::standard();
+    let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
+    assert!(r.success(), "{r:?}");
+    assert!(r.stdout.contains("] Snapshot 1 (Test Phone) - OK"), "{r:?}");
+    assert!(r.stdout.contains("] Snapshot 2 (Test Phone) - OK"), "{r:?}");
+}
+
+#[test]
+fn verify_names_failures_and_causes() {
+    let fx = Fixture::standard();
+    corrupt(&fx.chunks.kv_db);
+    fs::remove_file(&fx.chunks.media_part1).unwrap();
+
+    let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
+    assert!(!r.success(), "{r:?}");
+    assert!(
+        r.stdout
+            .contains("] Snapshot 1 (Test Phone) - FAILED with 1 error"),
+        "{r:?}"
+    );
+    assert!(
+        r.stdout
+            .contains("] Snapshot 2 (Test Phone) - FAILED with 1 error"),
+        "{r:?}"
+    );
+
+    let corrupted = format!(
+        "  - ERROR: Verification failed for {KV_PACKAGE}: Failed to read chunk {}: \
+         file content does not match its name",
+        fx.chunks.kv_db.display()
+    );
+    assert!(r.stderr.contains(&corrupted), "{r:?}");
+    let missing = format!(
+        "  - ERROR: Verification failed for {}: Chunk file {} is missing",
+        native("DCIM/Camera/IMG_0001.jpg").display(),
+        fx.chunks.media_part1.display()
+    );
+    assert!(r.stderr.contains(&missing), "{r:?}");
+
+    // The total is reported once, as the final error.
+    assert_eq!(r.stderr.matches("2 errors").count(), 1, "{r:?}");
+    assert!(!r.stdout.contains("2 errors"), "{r:?}");
 }
 
 // ── extract ─────────────────────────────────────────────────────────────────
@@ -350,6 +402,45 @@ fn app_chunk_with_padding_in_second_segment() {
 }
 
 #[test]
+fn extract_reports_results_per_snapshot() {
+    let fx = Fixture::standard();
+    let out = fx.out_dir("out");
+    let r = run_cmd(
+        "extract",
+        &fx.root,
+        &["--out", out.to_str().unwrap()],
+        MNEMONIC,
+    );
+    assert!(r.success(), "{r:?}");
+    assert!(
+        r.stdout
+            .contains("Snapshot 1 (Test Phone) - 2 packages extracted to 1_apps_"),
+        "{r:?}"
+    );
+    assert!(
+        r.stdout
+            .contains("Snapshot 2 (Test Phone) - 4 files extracted to 2_files_"),
+        "{r:?}"
+    );
+
+    let r = run_cmd(
+        "extract",
+        &fx.root,
+        &["--match", "no-such-name", "--out", out.to_str().unwrap()],
+        MNEMONIC,
+    );
+    assert!(r.success(), "{r:?}");
+    assert!(
+        r.stdout.contains("Snapshot 1 (Test Phone) - no matches"),
+        "{r:?}"
+    );
+    assert!(
+        r.stdout.contains("Snapshot 2 (Test Phone) - no matches"),
+        "{r:?}"
+    );
+}
+
+#[test]
 fn extract_fails_on_corrupted_chunk() {
     let fx = Fixture::standard();
     corrupt(&fx.chunks.media_part1);
@@ -362,6 +453,13 @@ fn extract_fails_on_corrupted_chunk() {
     );
     assert!(!r.success(), "{r:?}");
     assert!(r.stderr.contains("IMG_0001.jpg"), "{r:?}");
+    assert!(
+        r.stdout
+            .contains("Snapshot 2 (Test Phone) - 3 files extracted, 1 failed to 2_files_"),
+        "{r:?}"
+    );
+    assert!(r.stderr.contains("Errors during extraction:"), "{r:?}");
+    assert_eq!(r.stderr.matches("1 error(s)").count(), 1, "{r:?}");
 
     // The other files are still extracted.
     let files = find_subdir(&out, "2_files_");
@@ -428,8 +526,8 @@ fn unknown_snapshot_index_fails_all_commands() {
     assert!(!fx.out_dir("out-extract").exists(), "extract wrote output");
 }
 
-const HINT: &str = "If one is from another device, verify your own device's folder instead.";
-const LOAD_FAILURES: &str = "snapshot(s) could not be loaded (see warnings above)";
+const HINT: &str = "If a snapshot that could not be decrypted is from another device, \
+                    verify your own device's folder instead.";
 const UNDECRYPTABLE: &str =
     "could not be decrypted (corrupted, or encrypted with a different mnemonic)";
 
@@ -457,7 +555,11 @@ fn corrupted_app_snapshot_fails_verify_only() {
 
     let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
     assert!(!r.success(), "{r:?}");
-    assert!(r.stdout.contains(&format!("1 {LOAD_FAILURES}")), "{r:?}");
+    assert!(
+        r.stderr
+            .contains("Verification failed with 1 error (1 snapshot could not be loaded)"),
+        "{r:?}"
+    );
     assert!(!r.stdout.contains(HINT), "{r:?}");
 
     let r = run_cmd("verify", &fx.root, &["1"], MNEMONIC);
@@ -569,7 +671,10 @@ fn app_snapshot_from_other_mnemonic_is_skipped() {
                 .contains("Skipped 1 snapshot(s) encrypted with a different mnemonic."),
             "{command}: {r:?}"
         );
-        assert!(!r.stderr.contains("Warning"), "{command}: {r:?}");
+        assert!(
+            !r.stderr.contains("could not be loaded"),
+            "{command}: {r:?}"
+        );
         if *command == "verify" {
             assert!(r.stdout.contains("Verification successful"), "{r:?}");
         }
@@ -628,5 +733,36 @@ fn unreadable_folder_fails_verify_only_if_it_can_hold_snapshots() {
             .contains(&format!("{}: could not be read", repo.display())),
         "{r:?}"
     );
-    assert!(r.stdout.contains(&format!("1 {LOAD_FAILURES}")), "{r:?}");
+    assert!(
+        r.stderr
+            .contains("Verification failed with 1 error (1 snapshot could not be loaded)"),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn verify_error_count_breaks_down_load_failures() {
+    let fx = Fixture::standard();
+    corrupt(&fx.chunks.kv_db);
+    corrupt(&fx.chunks.document);
+    write_minimal_file_snapshot(
+        &fx.root,
+        "b1b1b1b1b1b1b1b1",
+        OTHER_MNEMONIC,
+        1_650_000_000_000,
+    );
+
+    let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
+    assert!(!r.success(), "{r:?}");
+    assert!(
+        r.stderr.contains(
+            "Verification failed with 3 errors (2 in verified snapshots, 1 snapshot could not be loaded)"
+        ),
+        "{r:?}"
+    );
+    assert!(
+        r.stderr.contains("Some snapshots could not be loaded:"),
+        "{r:?}"
+    );
+    assert!(r.stdout.contains(HINT), "{r:?}");
 }
