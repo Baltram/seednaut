@@ -535,6 +535,114 @@ fn extract_reports_results_per_snapshot() {
     );
 }
 
+/// Adds a file snapshot (index 2) with one valid and two invalid entries.
+fn add_file_snapshot_with_invalid_entries(fx: &Fixture) {
+    let repo = FileRepoWriter::new(&fx.root, FILE_REPO_ID, &Keys::from_mnemonic(MNEMONIC));
+    let (chunk, _) = repo.add_chunk(b"good");
+    let entry = |name: &str, zip_index| pb::calyxos::BackupMediaFile {
+        name: name.into(),
+        path: "Pictures".into(),
+        chunk_ids: vec![chunk.clone()],
+        zip_index,
+        ..Default::default()
+    };
+    repo.write_snapshot(&pb::calyxos::BackupSnapshot {
+        name: "Invalid".into(),
+        media_files: vec![
+            entry("good.jpg", 0),
+            entry("we\\ird.jpg", 0),
+            entry("neg.jpg", -1),
+        ],
+        time_start: 1_650_000_000_000,
+        ..Default::default()
+    });
+}
+
+#[test]
+fn extract_fails_invalid_entries_individually() {
+    let fx = Fixture::standard();
+    add_file_snapshot_with_invalid_entries(&fx);
+    let out = fx.out_dir("out");
+
+    let r = run_cmd(
+        "extract",
+        &fx.root,
+        &["2", "--out", out.to_str().unwrap()],
+        MNEMONIC,
+    );
+    assert!(!r.success(), "{r:?}");
+    assert!(
+        r.stdout
+            .contains("Snapshot 2 (Invalid) - 1 file extracted, 2 failed to 2_files_"),
+        "{r:?}"
+    );
+    assert!(
+        r.stderr
+            .contains("  - Pictures/we\\ird.jpg: Unsafe media file name: "),
+        "{r:?}"
+    );
+    assert!(
+        r.stderr
+            .contains("  - Pictures/neg.jpg: media file has invalid negative zip_index -1"),
+        "{r:?}"
+    );
+    assert_file_eq(
+        &find_subdir(&out, "2_files_")
+            .join("Pictures")
+            .join("good.jpg"),
+        b"good",
+    );
+}
+
+#[test]
+fn extract_ignores_invalid_entries_excluded_by_match() {
+    let fx = Fixture::standard();
+    add_file_snapshot_with_invalid_entries(&fx);
+    let out = fx.out_dir("out");
+
+    let r = run_cmd(
+        "extract",
+        &fx.root,
+        &["2", "--match", "good", "--out", out.to_str().unwrap()],
+        MNEMONIC,
+    );
+    assert!(r.success(), "{r:?}");
+    assert!(
+        r.stdout
+            .contains("Snapshot 2 (Invalid) - 1 file extracted to 2_files_"),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn extract_reports_every_file_of_a_missing_zip_chunk() {
+    let fx = Fixture::standard();
+    fs::remove_file(&fx.chunks.zip).unwrap();
+    let out = fx.out_dir("out");
+
+    let r = run_cmd(
+        "extract",
+        &fx.root,
+        &["2", "--out", out.to_str().unwrap()],
+        MNEMONIC,
+    );
+    assert!(!r.success(), "{r:?}");
+    for file in ["Documents/small_a.txt", "Download/small_b.txt"] {
+        let line = format!("  - {}: zip chunk ", native(file).display());
+        assert!(r.stderr.contains(&line), "{file}: {r:?}");
+    }
+    assert!(r.stderr.contains("is missing"), "{r:?}");
+    assert!(
+        r.stdout
+            .contains("Snapshot 2 (Test Phone) - 2 files extracted, 2 failed to 2_files_"),
+        "{r:?}"
+    );
+    assert!(
+        r.stderr.contains("Extraction completed with 2 error(s)"),
+        "{r:?}"
+    );
+}
+
 #[test]
 fn extract_fails_on_corrupted_chunk() {
     let fx = Fixture::standard();

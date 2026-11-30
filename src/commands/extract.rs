@@ -313,32 +313,25 @@ fn build_file_to_extract<'a>(
     last_modified: i64,
 ) -> Result<FileToExtract<'a>> {
     safe_path::validate_single_component(name)
-        .with_context(|| format!("Unsafe {kind} file name '{name}'"))?;
+        .with_context(|| format!("Unsafe {kind} file name"))?;
 
     let parent = if path.is_empty() || Path::new(path) == Path::new(".") {
         PathBuf::new()
     } else {
         safe_path::validate_relative_path(Path::new(path))
-            .with_context(|| format!("Unsafe {kind} file parent path '{path}'"))?
+            .with_context(|| format!("Unsafe {kind} file parent path"))?
     };
 
     let relative_path = safe_path::normalize_relative_path(&parent.join(name));
 
     if zip_index < 0 {
-        bail!(
-            "{} file '{}' has invalid negative zip_index {}",
-            kind,
-            relative_path.display(),
-            zip_index
-        );
+        bail!("{kind} file has invalid negative zip_index {zip_index}");
     }
 
     if zip_index > 0 && chunk_ids.len() != 1 {
         bail!(
-            "{} file '{}' has zip_index {} but {} chunk IDs; zip-backed files must have exactly 1 chunk ID",
-            kind,
-            relative_path.display(),
-            zip_index,
+            "{kind} file has zip_index {zip_index} but {} chunk IDs; \
+             zip-backed files must have exactly 1 chunk ID",
             chunk_ids.len()
         );
     }
@@ -350,6 +343,15 @@ fn build_file_to_extract<'a>(
         zip_index,
         last_modified,
     })
+}
+
+/// The entry's path as stored in the snapshot, `/`-separated.
+fn stored_path(path: &str, name: &str) -> String {
+    if path.is_empty() {
+        name.to_string()
+    } else {
+        format!("{path}/{name}")
+    }
 }
 
 fn extract_file_snapshot(
@@ -364,49 +366,51 @@ fn extract_file_snapshot(
     let file_key = ctx.derived_keys.file_stream_key;
     let chunk_id_key = ctx.derived_keys.chunk_id_key;
 
-    let media_files: Result<Vec<FileToExtract>> = snapshot
+    // Each entry with its path as stored in the snapshot, used to report and
+    // filter entries that fail validation.
+    let entries = snapshot
         .media_files
         .iter()
         .map(|f| {
-            build_file_to_extract(
+            let file = build_file_to_extract(
                 "media",
                 &f.name,
                 &f.path,
                 &f.chunk_ids,
                 f.zip_index,
                 f.last_modified,
-            )
+            );
+            (stored_path(&f.path, &f.name), file)
         })
-        .collect();
-
-    let doc_files: Result<Vec<FileToExtract>> = snapshot
-        .document_files
-        .iter()
-        .map(|f| {
-            build_file_to_extract(
+        .chain(snapshot.document_files.iter().map(|f| {
+            let file = build_file_to_extract(
                 "document",
                 &f.name,
                 &f.path,
                 &f.chunk_ids,
                 f.zip_index,
                 f.last_modified,
-            )
-        })
-        .collect();
+            );
+            (stored_path(&f.path, &f.name), file)
+        }));
 
-    let mut all_files = media_files?;
-    all_files.extend(doc_files?);
+    let mut all_files = Vec::new();
+    let mut errors = Vec::new();
+    for (stored, file) in entries {
+        let filter_path = match &file {
+            Ok(f) => f.relative_path.to_string_lossy().into_owned(),
+            Err(_) => stored.clone(),
+        };
+        if match_pattern.is_some_and(|p| !p.is_match(&filter_path)) {
+            continue;
+        }
+        match file {
+            Ok(f) => all_files.push(f),
+            Err(e) => errors.push(format!("{stored}: {e:#}")),
+        }
+    }
 
-    let all_files: Vec<FileToExtract> = all_files
-        .into_iter()
-        .filter(|f| {
-            match_pattern
-                .as_ref()
-                .is_none_or(|p| p.is_match(&f.relative_path.to_string_lossy()))
-        })
-        .collect();
-
-    if all_files.is_empty() && match_pattern.is_some() {
+    if all_files.is_empty() && errors.is_empty() && match_pattern.is_some() {
         return Ok((0, Vec::new()));
     }
 
@@ -440,20 +444,21 @@ fn extract_file_snapshot(
         }
     }
 
-    let errors = Mutex::new(Vec::new());
-    let succeeded = AtomicUsize::new(0);
-
     // Resolve output-path collisions (sequential; PathMapper requires &mut self).
     let mut mapper = safe_path::PathMapper::new();
-    for file in regular_files.iter_mut() {
-        let (dest, renamed) = mapper
-            .resolve_entry_path(&file.relative_path, snapshot_out_dir)
-            .with_context(|| {
-                format!(
-                    "Failed to resolve output path for '{}'",
+    let mut resolve = |file: &mut FileToExtract| {
+        let (dest, renamed) = match mapper.resolve_entry_path(&file.relative_path, snapshot_out_dir)
+        {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                errors.push(format!(
+                    "{}: Failed to resolve output path: {e:#}",
                     file.relative_path.display()
-                )
-            })?;
+                ));
+                pb.inc(1);
+                return false;
+            }
+        };
         if renamed {
             eprintln_above(
                 mp,
@@ -468,33 +473,15 @@ fn extract_file_snapshot(
             );
         }
         file.dest_path = dest;
-    }
+        true
+    };
+    regular_files.retain_mut(&mut resolve);
     for files in zipped_files_by_chunk.values_mut() {
-        for file in files.iter_mut() {
-            let (dest, renamed) = mapper
-                .resolve_entry_path(&file.relative_path, snapshot_out_dir)
-                .with_context(|| {
-                    format!(
-                        "Failed to resolve output path for '{}'",
-                        file.relative_path.display()
-                    )
-                })?;
-            if renamed {
-                eprintln_above(
-                    mp,
-                    &format!(
-                        "Warning: Renamed backup file for host compatibility: \
-                         original='{}' -> extracted='{}'",
-                        file.relative_path.display(),
-                        dest.strip_prefix(snapshot_out_dir)
-                            .unwrap_or(&dest)
-                            .display(),
-                    ),
-                );
-            }
-            file.dest_path = dest;
-        }
+        files.retain_mut(&mut resolve);
     }
+
+    let errors = Mutex::new(errors);
+    let succeeded = AtomicUsize::new(0);
 
     regular_files.par_iter().for_each_init(
         || FileChunkFetcher::new(&repo_path, file_key, chunk_id_key).map_err(|e| format!("{e:#}")),
@@ -502,7 +489,11 @@ fn extract_file_snapshot(
             let fetcher = match fetcher_result.as_ref() {
                 Ok(f) => f,
                 Err(msg) => {
-                    errors.lock().unwrap().push(msg.clone());
+                    errors
+                        .lock()
+                        .unwrap()
+                        .push(format!("{}: {msg}", file.relative_path.display()));
+                    pb.inc(1);
                     return;
                 }
             };
@@ -569,42 +560,31 @@ fn extract_file_snapshot(
     zipped_files_by_chunk.into_par_iter().for_each_init(
         || FileChunkFetcher::new(&repo_path, file_key, chunk_id_key).map_err(|e| format!("{e:#}")),
         |fetcher_result, (zip_chunk_hex, files_in_zip): (String, Vec<FileToExtract>)| {
+            let fail_all = |cause: String| {
+                let mut errors = errors.lock().unwrap();
+                for file in &files_in_zip {
+                    errors.push(format!(
+                        "{}: zip chunk {zip_chunk_hex}: {cause}",
+                        file.relative_path.display()
+                    ));
+                    pb.inc(1);
+                }
+            };
             let fetcher = match fetcher_result.as_ref() {
                 Ok(f) => f,
-                Err(msg) => {
-                    errors.lock().unwrap().push(msg.clone());
-                    return;
-                }
+                Err(msg) => return fail_all(msg.clone()),
             };
             let zip_chunk_id = match FileChunkId::from_str(&zip_chunk_hex) {
                 Ok(id) => id,
-                Err(e) => {
-                    errors
-                        .lock()
-                        .unwrap()
-                        .push(format!("zip chunk {}: {:#}", zip_chunk_hex, e));
-                    return;
-                }
+                Err(e) => return fail_all(format!("{e:#}")),
             };
             let zip_data = match fetcher.fetch_chunk(zip_chunk_id) {
                 Ok(data) => data,
-                Err(e) => {
-                    errors
-                        .lock()
-                        .unwrap()
-                        .push(format!("zip chunk {}: {:#}", zip_chunk_hex, e));
-                    return;
-                }
+                Err(e) => return fail_all(format!("{e:#}")),
             };
             let mut archive = match ZipArchive::new(Cursor::new(zip_data)) {
                 Ok(a) => a,
-                Err(e) => {
-                    errors
-                        .lock()
-                        .unwrap()
-                        .push(format!("zip chunk {}: {:#}", zip_chunk_hex, e));
-                    return;
-                }
+                Err(e) => return fail_all(format!("{e:#}")),
             };
 
             for file in files_in_zip {
@@ -615,8 +595,8 @@ fn extract_file_snapshot(
                     Ok(f) => f,
                     Err(e) => {
                         errors.lock().unwrap().push(format!(
-                            "Entry '{}' in zip chunk {}: {:#}",
-                            entry_name, zip_chunk_hex, e
+                            "{}: zip chunk {zip_chunk_hex}, entry {entry_name}: {e:#}",
+                            file.relative_path.display()
                         ));
                         pb.inc(1);
                         continue;
