@@ -30,16 +30,16 @@ impl<'a, F: ChunkFetcher> ReassemblingReader<'a, F> {
 
 impl<'a, F: ChunkFetcher> Read for ReassemblingReader<'a, F> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.current_buffer.position() >= self.current_buffer.get_ref().len() as u64 {
-            if let Some(next_id) = self.chunk_ids.next() {
-                let data = self
-                    .fetcher
-                    .fetch_chunk(next_id)
-                    .map_err(std::io::Error::other)?;
-                self.current_buffer = Cursor::new(data);
-            } else {
+        // Returning 0 signals the end of the data, so skip empty chunks.
+        while self.current_buffer.position() >= self.current_buffer.get_ref().len() as u64 {
+            let Some(next_id) = self.chunk_ids.next() else {
                 return Ok(0);
-            }
+            };
+            let data = self
+                .fetcher
+                .fetch_chunk(next_id)
+                .map_err(std::io::Error::other)?;
+            self.current_buffer = Cursor::new(data);
         }
         self.current_buffer.read(buf)
     }
@@ -146,5 +146,22 @@ mod tests {
         reader.read_to_end(&mut output).unwrap();
 
         assert_eq!(output, vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+    }
+
+    #[test]
+    fn test_reader_skips_empty_chunks() {
+        let mut map = HashMap::new();
+        map.insert(0, vec![]);
+        map.insert(1, vec![0xAA, 0xBB]);
+        map.insert(2, vec![0xCC]);
+
+        let fetcher = MockFetcher { data: map };
+        let ids = [0, 1, 0, 0, 2, 0].map(MockChunkId).to_vec();
+        let mut output = Vec::new();
+        ReassemblingReader::new(&fetcher, ids)
+            .read_to_end(&mut output)
+            .unwrap();
+
+        assert_eq!(output, vec![0xAA, 0xBB, 0xCC]);
     }
 }
