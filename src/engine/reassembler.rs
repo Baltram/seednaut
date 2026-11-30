@@ -117,6 +117,9 @@ mod tests {
 
     impl ChunkFetcher for MockFetcher {
         type ChunkId = MockChunkId;
+        fn chunk_path(&self, id: MockChunkId) -> Result<std::path::PathBuf> {
+            Ok(id.0.to_string().into())
+        }
         fn fetch_chunk(&self, id: MockChunkId) -> Result<Vec<u8>> {
             self.data
                 .get(&id.0)

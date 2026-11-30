@@ -10,14 +10,29 @@ use crate::util::path as safe_path;
 use anyhow::{Context, Result};
 use indicatif::{MultiProgress, ProgressBar};
 use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// A chunk check, identified by the chunk file and the expected chunk ID.
+type ChunkKey = (PathBuf, String);
+
+/// Results of the chunk checks done so far in this run, so chunks shared
+/// between packages, files and snapshots are only checked once.
+type ChunkResults = HashMap<ChunkKey, Result<(), String>>;
+
+/// A package, file or other unit of a snapshot whose chunks are verified together.
+struct Item<C> {
+    label: String,
+    /// The item's chunk IDs, or why they could not be determined.
+    chunks: Result<Vec<C>, String>,
+}
 
 /// Verifies all chunks in the given snapshots are readable and cryptographically valid.
-/// Uses a Rayon thread pool for parallelism across files/packages.
+/// Each chunk is checked once per run; checks run in parallel on a Rayon thread pool.
 ///
 /// When all snapshots are selected, snapshot files that could not be loaded
 /// count as errors too, except those provably made with a different mnemonic.
@@ -37,6 +52,7 @@ pub fn verify_snapshots(ctx: &AppContext, selector: &SnapshotSelector) -> Result
 
     println!("Verifying {} snapshot(s)...", snapshots_to_process.len());
     let multi_progress = MultiProgress::new();
+    let mut chunk_results = ChunkResults::new();
     let mut total_errors = 0;
 
     for s_info in snapshots_to_process {
@@ -46,10 +62,10 @@ pub fn verify_snapshots(ctx: &AppContext, selector: &SnapshotSelector) -> Result
 
         let errors = match &s_info.raw_snapshot {
             RawSnapshot::App(snapshot) => {
-                verify_app_snapshot(ctx, s_info, snapshot, &multi_progress)?
+                verify_app_snapshot(ctx, s_info, snapshot, &mut chunk_results, &multi_progress)?
             }
             RawSnapshot::File(snapshot) => {
-                verify_file_snapshot(ctx, s_info, snapshot, &multi_progress)?
+                verify_file_snapshot(ctx, s_info, snapshot, &mut chunk_results, &multi_progress)?
             }
         };
 
@@ -136,97 +152,144 @@ fn collect_app_chunk_ids(
     Ok(all_chunks)
 }
 
+/// Verifies the chunks of `items` that were not checked yet in this run and
+/// reports every item with bad chunks. Returns the number of such items.
+fn verify_items<F, C>(
+    items: &[Item<C>],
+    new_fetcher: impl Fn() -> Result<F> + Sync + Send,
+    chunk_results: &mut ChunkResults,
+    mp: &MultiProgress,
+    prefix: String,
+) -> Result<usize>
+where
+    F: ChunkFetcher<ChunkId = C>,
+    C: Display + Copy + Send + Sync,
+{
+    let resolver = new_fetcher()?;
+
+    // Where each chunk is stored, per item. Chunks that can't be located
+    // (e.g. missing snapshot metadata) fail without a check.
+    let keys: Vec<Vec<(C, Result<ChunkKey, String>)>> = items
+        .iter()
+        .map(|item| {
+            item.chunks
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|&chunk| {
+                    let key = resolver
+                        .chunk_path(chunk)
+                        .map(|path| (path, chunk.to_string()))
+                        .map_err(|e| format!("{e:#}"));
+                    (chunk, key)
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut queued = HashSet::new();
+    let to_check: Vec<(C, &ChunkKey)> = keys
+        .iter()
+        .flatten()
+        .filter_map(|(chunk, key)| key.as_ref().ok().map(|key| (*chunk, key)))
+        .filter(|(_, key)| !chunk_results.contains_key(*key) && queued.insert(*key))
+        .collect();
+
+    let pb = mp.add(ProgressBar::new(to_check.len() as u64));
+    pb.set_style(style::bar_yellow());
+    pb.set_prefix(prefix);
+    pb.set_message("chunks");
+
+    let checked: Vec<(ChunkKey, Result<(), String>)> = to_check
+        .par_iter()
+        .map_init(
+            || new_fetcher().map_err(|e| format!("{e:#}")),
+            |fetcher, (chunk, key)| {
+                let result = match fetcher {
+                    Ok(fetcher) => fetcher
+                        .fetch_chunk(*chunk)
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:#}")),
+                    Err(msg) => Err(msg.clone()),
+                };
+                pb.inc(1);
+                ((*key).clone(), result)
+            },
+        )
+        .collect();
+    pb.finish_and_clear();
+    chunk_results.extend(checked);
+
+    let mut failed_items = 0;
+    for (item, item_keys) in items.iter().zip(&keys) {
+        let mut seen = HashSet::new();
+        let errors: Vec<&str> = match &item.chunks {
+            Err(msg) => vec![msg.as_str()],
+            Ok(_) => item_keys
+                .iter()
+                .filter_map(|(_, key)| match key {
+                    Err(msg) => Some(msg.as_str()),
+                    Ok(key) if !seen.insert(key) => None,
+                    Ok(key) => chunk_results[key].as_ref().err().map(String::as_str),
+                })
+                .collect(),
+        };
+        let Some(first) = errors.first() else {
+            continue;
+        };
+        failed_items += 1;
+        let more = match errors.len() - 1 {
+            0 => String::new(),
+            1 => " (and 1 more bad chunk)".to_string(),
+            n => format!(" (and {n} more bad chunks)"),
+        };
+        eprintln_above(
+            mp,
+            &format!(
+                "  - ERROR: Verification failed for {}: {first}{more}",
+                item.label
+            ),
+        );
+    }
+    Ok(failed_items)
+}
+
 fn verify_app_snapshot(
     ctx: &AppContext,
     s_info: &SnapshotInfo,
     snapshot: &pb_seedvault::Snapshot,
+    chunk_results: &mut ChunkResults,
     mp: &MultiProgress,
 ) -> Result<usize> {
     let blobs = Arc::new(snapshot.blobs.clone());
-    let repo_path = s_info.repo_path.clone();
+    let repo_path = &s_info.repo_path;
     let app_key = ctx.derived_keys.app_stream_key;
 
-    let packages: Vec<_> = snapshot.apps.iter().collect();
-    let error_count = AtomicUsize::new(0);
-    let pb = mp.add(ProgressBar::new(packages.len() as u64));
-    pb.set_style(style::bar_yellow());
-    pb.set_prefix(format!("Snapshot {}", s_info.index));
+    let icons = Item {
+        label: "snapshot icons".to_string(),
+        chunks: snapshot
+            .icon_chunk_ids
+            .iter()
+            .map(|bytes| AppChunkId::try_from(bytes.as_slice()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("Invalid icon chunk ID: {e}")),
+    };
+    let mut items = vec![icons];
+    items.extend(snapshot.apps.iter().map(|(pkg_name, app_meta)| Item {
+        label: pkg_name.clone(),
+        chunks: collect_app_chunk_ids(app_meta).map_err(|e| format!("{e:#}")),
+    }));
 
-    let icon_fetcher = AppChunkFetcher::new(&repo_path, app_key, blobs.clone())
-        .context("Failed to initialize app chunk fetcher for icon verification")?;
-
-    for bytes in &snapshot.icon_chunk_ids {
-        let chunk_id = match AppChunkId::try_from(bytes.as_slice()) {
-            Ok(id) => id,
-            Err(e) => {
-                error_count.fetch_add(1, Ordering::SeqCst);
-                eprintln_above(mp, &format!("  - ERROR: Invalid icon chunk ID: {e}"));
-                continue;
-            }
-        };
-
-        if let Err(e) = icon_fetcher.fetch_chunk(chunk_id) {
-            error_count.fetch_add(1, Ordering::SeqCst);
-            eprintln_above(
-                mp,
-                &format!(
-                    "  - ERROR: Verification failed for snapshot icon chunk {chunk_id}: {e:#}"
-                ),
-            );
-        }
-    }
-
-    packages.par_iter().for_each_init(
-        || AppChunkFetcher::new(&repo_path, app_key, blobs.clone()).map_err(|e| format!("{e:#}")),
-        |fetcher_result, (pkg_name, app_meta)| {
-            pb.set_message(pkg_name.to_string());
-
-            let fetcher = match fetcher_result.as_ref() {
-                Ok(fetcher) => fetcher,
-                Err(msg) => {
-                    error_count.fetch_add(1, Ordering::SeqCst);
-                    eprintln_above(
-                        mp,
-                        &format!(
-                            "  - ERROR: Failed to initialize app chunk fetcher for {pkg_name}: {msg}"
-                        ),
-                    );
-                    pb.inc(1);
-                    return;
-                }
-            };
-
-            let all_chunks = match collect_app_chunk_ids(app_meta) {
-                Ok(ids) => ids,
-                Err(e) => {
-                    error_count.fetch_add(1, Ordering::SeqCst);
-                    eprintln_above(
-                        mp,
-                        &format!("  - ERROR: Verification failed for {pkg_name}: {e:#}"),
-                    );
-                    pb.inc(1);
-                    return;
-                }
-            };
-
-            for chunk_id in all_chunks {
-                if let Err(e) = fetcher.fetch_chunk(chunk_id) {
-                    error_count.fetch_add(1, Ordering::SeqCst);
-                    eprintln_above(
-                        mp,
-                        &format!("  - ERROR: Verification failed for {pkg_name}: {e:#}"),
-                    );
-                    pb.inc(1);
-                    return;
-                }
-            }
-
-            pb.inc(1);
+    verify_items(
+        &items,
+        || {
+            AppChunkFetcher::new(repo_path, app_key, blobs.clone())
+                .context("Failed to initialize app chunk fetcher")
         },
-    );
-
-    pb.finish_and_clear();
-    Ok(error_count.load(Ordering::SeqCst))
+        chunk_results,
+        mp,
+        format!("Snapshot {}", s_info.index),
+    )
 }
 
 fn format_snapshot_file_path(path: &str, name: &str) -> String {
@@ -243,72 +306,42 @@ fn verify_file_snapshot(
     ctx: &AppContext,
     s_info: &SnapshotInfo,
     snapshot: &pb_calyxos::BackupSnapshot,
+    chunk_results: &mut ChunkResults,
     mp: &MultiProgress,
 ) -> Result<usize> {
-    let repo_path = s_info.repo_path.clone();
+    let repo_path = &s_info.repo_path;
     let file_key = ctx.derived_keys.file_stream_key;
     let chunk_id_key = ctx.derived_keys.chunk_id_key;
 
-    let files: Vec<_> = snapshot
+    let item = |path: &str, name: &str, chunk_ids: &[String]| Item {
+        label: format_snapshot_file_path(path, name),
+        chunks: chunk_ids
+            .iter()
+            .map(|hex| {
+                FileChunkId::from_str(hex).map_err(|e| format!("Invalid chunk ID {hex}: {e}"))
+            })
+            .collect(),
+    };
+    let items: Vec<Item<FileChunkId>> = snapshot
         .media_files
         .iter()
-        .map(|f| (format_snapshot_file_path(&f.path, &f.name), &f.chunk_ids))
+        .map(|f| item(&f.path, &f.name, &f.chunk_ids))
         .chain(
             snapshot
                 .document_files
                 .iter()
-                .map(|f| (format_snapshot_file_path(&f.path, &f.name), &f.chunk_ids)),
+                .map(|f| item(&f.path, &f.name, &f.chunk_ids)),
         )
         .collect();
 
-    let error_count = AtomicUsize::new(0);
-    let pb = mp.add(ProgressBar::new(files.len() as u64));
-    pb.set_style(style::bar_yellow());
-    pb.set_prefix(format!("Snapshot {}", s_info.index));
-
-    files.par_iter().for_each_init(
-        || FileChunkFetcher::new(&repo_path, file_key, chunk_id_key).map_err(|e| format!("{e:#}")),
-        |fetcher_result, (full_path, chunk_ids_hex)| {
-            pb.set_message(full_path.clone());
-            let mut error = None;
-
-            let fetcher = match fetcher_result.as_ref() {
-                Ok(fetcher) => fetcher,
-                Err(msg) => {
-                    error_count.fetch_add(1, Ordering::SeqCst);
-                    eprintln_above(
-                        mp,
-                        &format!(
-                            "  - ERROR: Failed to initialize file chunk fetcher for {full_path}: {msg}"
-                        ),
-                    );
-                    pb.inc(1);
-                    return;
-                }
-            };
-
-            for chunk_hex in chunk_ids_hex.iter() {
-                let result = FileChunkId::from_str(chunk_hex)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|chunk_id| fetcher.fetch_chunk(chunk_id));
-                if let Err(e) = result {
-                    error = Some(e);
-                    break;
-                }
-            }
-
-            if let Some(e) = error {
-                error_count.fetch_add(1, Ordering::SeqCst);
-                eprintln_above(
-                    mp,
-                    &format!("  - ERROR: Verification failed for {full_path}: {e:#}"),
-                );
-            }
-
-            pb.inc(1);
+    verify_items(
+        &items,
+        || {
+            FileChunkFetcher::new(repo_path, file_key, chunk_id_key)
+                .context("Failed to initialize file chunk fetcher")
         },
-    );
-
-    pb.finish_and_clear();
-    Ok(error_count.load(Ordering::SeqCst))
+        chunk_results,
+        mp,
+        format!("Snapshot {}", s_info.index),
+    )
 }

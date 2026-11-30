@@ -27,6 +27,9 @@ fn chunk_error(error: DecryptError, path: &Path) -> anyhow::Error {
 pub trait ChunkFetcher {
     type ChunkId: Display + Copy;
 
+    /// Returns the path of the file that stores the chunk.
+    fn chunk_path(&self, id: Self::ChunkId) -> Result<PathBuf>;
+
     fn fetch_chunk(&self, id: Self::ChunkId) -> Result<Vec<u8>>;
 }
 pub struct AppChunkFetcher {
@@ -61,11 +64,8 @@ impl AppChunkFetcher {
 impl ChunkFetcher for AppChunkFetcher {
     type ChunkId = AppChunkId;
 
-    /// Fetches a single app data chunk by its ID.
-    ///
-    /// Looks up the on-disk blob ID from snapshot metadata, reads the blob file,
-    /// decrypts it, and verifies the content hash matches the request.
-    fn fetch_chunk(&self, chunk_id: Self::ChunkId) -> Result<Vec<u8>> {
+    /// Looks up the on-disk blob ID of the chunk in the snapshot metadata.
+    fn chunk_path(&self, chunk_id: Self::ChunkId) -> Result<PathBuf> {
         let chunk_id_hex = chunk_id.to_string();
 
         let blob_meta = self.blobs.get(&chunk_id_hex).ok_or_else(|| {
@@ -82,7 +82,16 @@ impl ChunkFetcher for AppChunkFetcher {
             .with_context(|| format!("Invalid blob ID format for chunk {}", chunk_id_hex))?;
         let blob_id_hex = blob_id.to_string();
 
-        let blob_path = self.repo_path.join(&blob_id_hex[..2]).join(&blob_id_hex);
+        Ok(self.repo_path.join(&blob_id_hex[..2]).join(&blob_id_hex))
+    }
+
+    /// Fetches a single app data chunk by its ID.
+    ///
+    /// Reads the blob file, decrypts it, and verifies the content hash
+    /// matches the request.
+    fn fetch_chunk(&self, chunk_id: Self::ChunkId) -> Result<Vec<u8>> {
+        let chunk_id_hex = chunk_id.to_string();
+        let blob_path = self.chunk_path(chunk_id)?;
 
         let decompressed_data =
             decrypt_and_decompress(&blob_path, &*self.aead, RepoFileType::AppChunk)
@@ -131,14 +140,18 @@ impl FileChunkFetcher {
 impl ChunkFetcher for FileChunkFetcher {
     type ChunkId = FileChunkId;
 
+    /// The chunk file is named after the chunk ID.
+    fn chunk_path(&self, chunk_id: Self::ChunkId) -> Result<PathBuf> {
+        let chunk_id_hex = chunk_id.to_string();
+        Ok(self.repo_path.join(&chunk_id_hex[..2]).join(&chunk_id_hex))
+    }
+
     /// Fetches a single file data chunk by its ID.
     ///
-    /// Finds the chunk file on disk (filename = chunk ID), decrypts it,
-    /// and verifies the content HMAC.
+    /// Decrypts the chunk file and verifies the content HMAC.
     fn fetch_chunk(&self, chunk_id: Self::ChunkId) -> Result<Vec<u8>> {
         let chunk_id_hex = chunk_id.to_string();
-
-        let chunk_path = self.repo_path.join(&chunk_id_hex[..2]).join(&chunk_id_hex);
+        let chunk_path = self.chunk_path(chunk_id)?;
 
         let decrypted_data = decrypt_and_decompress(
             &chunk_path,

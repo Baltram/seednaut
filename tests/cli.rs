@@ -197,6 +197,101 @@ fn verify_names_failures_and_causes() {
     assert!(!r.stdout.contains("2 errors"), "{r:?}");
 }
 
+/// Writes a second app snapshot with one package whose APK is `SHARED_APK`,
+/// either stored in the standard fixture's blob or in a new one.
+fn add_app_snapshot_with_shared_apk(fx: &Fixture, reuse_blob: bool) {
+    let mut repo = AppRepoWriter::new(&fx.root, APP_REPO_ID, &Keys::from_mnemonic(MNEMONIC));
+    let chunk = if reuse_blob {
+        repo.reuse_blob(SHARED_APK, &fx.chunks.shared_apk)
+    } else {
+        repo.add_chunk(SHARED_APK).0
+    };
+    let mut apps = std::collections::HashMap::new();
+    apps.insert(
+        "org.example.later".to_string(),
+        pb::seedvault::snapshot::App {
+            apk: Some(pb::seedvault::snapshot::Apk {
+                splits: vec![pb::seedvault::snapshot::Split {
+                    name: "BASE_SPLIT".into(),
+                    chunk_ids: vec![chunk],
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    repo.write_snapshot(pb::seedvault::Snapshot {
+        version: 2,
+        token: APP_SNAPSHOT_TIME + 1000,
+        name: "Later".into(),
+        apps,
+        ..Default::default()
+    });
+}
+
+#[test]
+fn verify_reports_shared_bad_chunk_for_every_user() {
+    let fx = Fixture::standard();
+    add_app_snapshot_with_shared_apk(&fx, true);
+    corrupt(&fx.chunks.shared_apk);
+
+    let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
+    assert!(!r.success(), "{r:?}");
+    for package in [KV_PACKAGE, FULL_PACKAGE, "org.example.later"] {
+        let line = format!("  - ERROR: Verification failed for {package}: ");
+        assert_eq!(r.stderr.matches(&line).count(), 1, "{package}: {r:?}");
+    }
+    assert!(
+        r.stdout
+            .contains("] Snapshot 1 (Later) - FAILED with 1 error"),
+        "{r:?}"
+    );
+    assert!(
+        r.stdout
+            .contains("] Snapshot 2 (Test Phone) - FAILED with 2 errors"),
+        "{r:?}"
+    );
+}
+
+/// The same chunk stored in two different blob files is checked in both.
+#[test]
+fn verify_checks_each_blob_of_a_chunk() {
+    let fx = Fixture::standard();
+    add_app_snapshot_with_shared_apk(&fx, false);
+    corrupt(&fx.chunks.shared_apk);
+
+    let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
+    assert!(!r.success(), "{r:?}");
+    assert!(r.stdout.contains("] Snapshot 1 (Later) - OK"), "{r:?}");
+    assert!(
+        r.stdout
+            .contains("] Snapshot 2 (Test Phone) - FAILED with 2 errors"),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn verify_counts_further_bad_chunks_of_an_item() {
+    let fx = Fixture::standard();
+    corrupt(&fx.chunks.full_tar_part1);
+    corrupt(&fx.chunks.full_tar_part2);
+    corrupt(&fx.chunks.full_split_apk);
+
+    let r = run_cmd("verify", &fx.root, &[], MNEMONIC);
+    assert!(!r.success(), "{r:?}");
+    let line = format!(
+        "  - ERROR: Verification failed for {FULL_PACKAGE}: Failed to read chunk {}: ",
+        fx.chunks.full_tar_part1.display()
+    );
+    assert!(r.stderr.contains(&line), "{r:?}");
+    assert!(r.stderr.contains("(and 2 more bad chunks)"), "{r:?}");
+    assert!(
+        r.stdout
+            .contains("] Snapshot 1 (Test Phone) - FAILED with 1 error"),
+        "{r:?}"
+    );
+}
+
 // ── extract ─────────────────────────────────────────────────────────────────
 
 #[test]

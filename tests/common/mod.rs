@@ -233,6 +233,22 @@ impl AppRepoWriter {
         (chunk_id, path)
     }
 
+    /// References an existing blob file for `data`, as Seedvault does for
+    /// chunks that are unchanged since an earlier snapshot. Returns the chunk ID.
+    pub fn reuse_blob(&mut self, data: &[u8], blob_path: &Path) -> Vec<u8> {
+        let chunk_id = Sha256::digest(data).to_vec();
+        let blob_hex = blob_path.file_name().unwrap().to_str().unwrap();
+        self.blobs.insert(
+            hex::encode(&chunk_id),
+            AppBlob {
+                id: hex::decode(blob_hex).unwrap(),
+                length: fs::metadata(blob_path).unwrap().len() as u32,
+                uncompressed_length: data.len() as u32,
+            },
+        );
+        chunk_id
+    }
+
     /// Encrypts and writes the snapshot (with the blob map filled in) and
     /// returns its path, `<sha256 of file>.snapshot`.
     pub fn write_snapshot(&self, mut snapshot: AppSnapshot) -> PathBuf {
