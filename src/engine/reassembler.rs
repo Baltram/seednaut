@@ -1,10 +1,11 @@
 use crate::engine::fetcher::{AppChunkFetcher, ChunkFetcher};
 use crate::engine::types::AppChunkId;
 use crate::engine::types::pb::seedvault::snapshot::Apk as ApkMeta;
+use crate::util::output::OutputFile;
 use crate::util::path as safe_path;
 use anyhow::{Context, Result};
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::vec::IntoIter;
@@ -87,11 +88,10 @@ pub fn reassemble_apk(apk_meta: &ApkMeta, fetcher: &AppChunkFetcher, out_dir: &P
             })
             .collect::<Result<_>>()?;
 
-        let mut file = File::create(&out_path)
-            .with_context(|| format!("Failed to create APK split file '{}'", out_path.display()))?;
-
+        let mut file = OutputFile::create(&out_path)?;
         reassemble_data(chunk_ids, fetcher, &mut file)
             .with_context(|| format!("Failed to reassemble APK split '{}'", split.name))?;
+        file.commit(None)?;
     }
 
     Ok(())

@@ -5,6 +5,7 @@ use crate::engine::reassembler;
 use crate::engine::types::pb::{calyxos as pb_calyxos, seedvault as pb_seedvault};
 use crate::engine::types::{AppChunkId, FileChunkId, RawSnapshot, SnapshotInfo, SnapshotType};
 use crate::ui::{eprintln_above, println_above, style};
+use crate::util::output::{self, OutputFile};
 use crate::util::{path as safe_path, sqlite, tar};
 
 use anyhow::{Context, Result, bail};
@@ -13,7 +14,7 @@ use rayon::prelude::*;
 use regex::Regex;
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -21,9 +22,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use zip::ZipArchive;
 
-/// Converts a millisecond timestamp to FileTime for setting file modification times.
-fn ms_to_filetime(ms: i64) -> filetime::FileTime {
-    filetime::FileTime::from_unix_time(ms / 1000, (ms % 1000 * 1_000_000) as u32)
+/// Converts a millisecond timestamp to a modification time, if one is set.
+fn mtime_from_ms(ms: i64) -> Option<filetime::FileTime> {
+    (ms > 0).then(|| filetime::FileTime::from_unix_time(ms / 1000, (ms % 1000 * 1_000_000) as u32))
 }
 
 /// Extracts data from selected snapshots into the output directory,
@@ -189,8 +190,7 @@ fn extract_app_snapshot(
     fs::create_dir_all(snapshot_out_dir)?;
     let json_path = snapshot_out_dir.join("_seedvault_snapshot.json");
     let snapshot_json = crate::util::proto::serialize_app_snapshot(snapshot)?;
-    fs::write(&json_path, snapshot_json)
-        .with_context(|| format!("Failed to write snapshot metadata to {:?}", json_path))?;
+    output::write(&json_path, snapshot_json.as_bytes())?;
 
     let blobs = Arc::new(snapshot.blobs.clone());
     let repo_path = s_info.repo_path.clone();
@@ -246,8 +246,9 @@ fn extract_app_snapshot(
                             } else {
                                 let db_path =
                                     pkg_dir.join(format!("{}.db", pkg_name_norm.to_string_lossy()));
-                                let mut file = File::create(&db_path)?;
+                                let mut file = OutputFile::create(&db_path)?;
                                 reassembler::reassemble_data(chunk_ids, fetcher, &mut file)?;
+                                file.commit(None)?;
                             }
                         }
                         Ok(pb_seedvault::snapshot::BackupType::Full) => {
@@ -259,8 +260,9 @@ fn extract_app_snapshot(
                                 tar::safe_extract_tar(reader, &data_dir, pkg_name, &warn)?;
                             } else {
                                 let tar_path = pkg_dir.join("data.tar");
-                                let mut file = File::create(&tar_path)?;
+                                let mut file = OutputFile::create(&tar_path)?;
                                 reassembler::reassemble_data(chunk_ids, fetcher, &mut file)?;
+                                file.commit(None)?;
                             }
                         }
                         _ => bail!("Unknown backup type for package {}", pkg_name),
@@ -417,8 +419,7 @@ fn extract_file_snapshot(
     fs::create_dir_all(snapshot_out_dir)?;
     let json_path = snapshot_out_dir.join("_seedvault_snapshot.json");
     let snapshot_json = crate::util::proto::serialize_file_snapshot(snapshot)?;
-    fs::write(&json_path, snapshot_json)
-        .with_context(|| format!("Failed to write snapshot metadata to {:?}", json_path))?;
+    output::write(&json_path, snapshot_json.as_bytes())?;
 
     let file_count = all_files.len();
 
@@ -520,24 +521,9 @@ fn extract_file_snapshot(
             let out_path = &file.dest_path;
 
             let result = (|| -> Result<()> {
-                if let Some(parent) = out_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                if let Ok(meta) = fs::symlink_metadata(out_path) {
-                    if meta.is_dir() {
-                        fs::remove_dir_all(out_path)?;
-                    } else {
-                        let _ = fs::remove_file(out_path);
-                    }
-                }
-                let mut out_file = File::create(out_path)?;
+                let mut out_file = OutputFile::create(out_path)?;
                 reassembler::reassemble_data(chunk_ids, fetcher, &mut out_file)?;
-                drop(out_file);
-                if file.last_modified > 0 {
-                    let mtime = ms_to_filetime(file.last_modified);
-                    filetime::set_file_mtime(out_path, mtime)?;
-                }
-                Ok(())
+                out_file.commit(mtime_from_ms(file.last_modified))
             })();
 
             match result {
@@ -606,24 +592,9 @@ fn extract_file_snapshot(
                 let out_path = &file.dest_path;
 
                 let result = (|| -> Result<()> {
-                    if let Some(parent) = out_path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    if let Ok(meta) = fs::symlink_metadata(out_path) {
-                        if meta.is_dir() {
-                            fs::remove_dir_all(out_path)?;
-                        } else {
-                            let _ = fs::remove_file(out_path);
-                        }
-                    }
-                    let mut out_file = File::create(out_path)?;
+                    let mut out_file = OutputFile::create(out_path)?;
                     std::io::copy(&mut zip_file, &mut out_file)?;
-                    drop(out_file);
-                    if file.last_modified > 0 {
-                        let mtime = ms_to_filetime(file.last_modified);
-                        filetime::set_file_mtime(out_path, mtime)?;
-                    }
-                    Ok(())
+                    out_file.commit(mtime_from_ms(file.last_modified))
                 })();
 
                 match result {

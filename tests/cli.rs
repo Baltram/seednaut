@@ -395,6 +395,33 @@ fn extract_export_converts_app_data() {
 }
 
 #[test]
+#[cfg(unix)]
+fn extract_export_keeps_private_tar_file_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::standard();
+    let out = fx.out_dir("out");
+    let r = run_cmd(
+        "extract",
+        &fx.root,
+        &["--export", "--out", out.to_str().unwrap()],
+        MNEMONIC,
+    );
+    assert!(r.success(), "{r:?}");
+
+    let data = find_subdir(&out, "1_apps_")
+        .join(FULL_PACKAGE)
+        .join("full")
+        .join("data");
+    for (path, _) in FULL_TAR_FILES {
+        let mode = fs::metadata(data.join(native(path)))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "mode of {path}");
+    }
+}
+
+#[test]
 fn extract_match_filters_packages_and_files() {
     let fx = Fixture::standard();
     let out = fx.out_dir("out");
@@ -664,9 +691,52 @@ fn extract_fails_on_corrupted_chunk() {
     assert!(r.stderr.contains("Errors during extraction:"), "{r:?}");
     assert_eq!(r.stderr.matches("1 error(s)").count(), 1, "{r:?}");
 
-    // The other files are still extracted.
+    // The other files are still extracted, the failed one is not.
     let files = find_subdir(&out, "2_files_");
     assert!(files.join(native("Documents/notes.txt")).is_file());
+    assert!(!files.join(native("DCIM/Camera/IMG_0001.jpg")).exists());
+    assert_eq!(temp_files(&out), Vec::<PathBuf>::new());
+}
+
+/// Temporary files left in `dir` by interrupted writes.
+fn temp_files(dir: &Path) -> Vec<PathBuf> {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .map(|e| e.unwrap().into_path())
+        .filter(|p| p.to_string_lossy().ends_with(".part"))
+        .collect()
+}
+
+#[test]
+fn failed_extract_keeps_previously_extracted_files() {
+    let fx = Fixture::standard();
+    let out = fx.out_dir("out");
+    let args = ["--out", out.to_str().unwrap()];
+    let r = run_cmd("extract", &fx.root, &args, MNEMONIC);
+    assert!(r.success(), "{r:?}");
+
+    // Damage the second chunk of a file, the K/V database and the second
+    // chunk of the full backup tar, then extract into the same folder again.
+    corrupt(&fx.chunks.media_part2);
+    corrupt(&fx.chunks.kv_db);
+    corrupt(&fx.chunks.full_tar_part2);
+    let r = run_cmd("extract", &fx.root, &args, MNEMONIC);
+    assert!(!r.success(), "{r:?}");
+    assert!(
+        r.stderr.contains("Extraction completed with 3 error(s)"),
+        "{r:?}"
+    );
+
+    let apps = find_subdir(&out, "1_apps_");
+    assert_file_eq(
+        &apps.join(KV_PACKAGE).join(format!("{KV_PACKAGE}.db")),
+        &fx.kv_db,
+    );
+    assert_file_eq(&apps.join(FULL_PACKAGE).join("data.tar"), &fx.full_tar);
+    let files = find_subdir(&out, "2_files_");
+    let media = &fx.files[0];
+    assert_file_eq(&files.join(native(media.relative_path)), &media.content);
+    assert_eq!(temp_files(&out), Vec::<PathBuf>::new());
 }
 
 // ── loading snapshots and exit codes ────────────────────────────────────────

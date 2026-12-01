@@ -2,10 +2,11 @@ use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose};
 use rusqlite::{Connection, types::ValueRef};
 use serde_json::{Map, Value as JsonValue, json};
-use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use tempfile::NamedTempFile;
+
+use super::output;
 
 /// Quotes a SQLite identifier safely by doubling embedded double quotes.
 fn quote_identifier(ident: &str) -> String {
@@ -76,20 +77,8 @@ pub fn export_sqlite_to_json(db_bytes: &[u8], out_json_path: &Path) -> Result<()
 
     let final_json = json!({ "tables": export_data });
 
-    if let Some(parent) = out_json_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).context("Failed to create parent directory for JSON output")?;
-    }
-    let out_file = File::create(out_json_path).with_context(|| {
-        format!(
-            "Failed to create JSON output file at {}",
-            out_json_path.display()
-        )
-    })?;
-
-    serde_json::to_writer_pretty(out_file, &final_json)
-        .context("Failed to write JSON to output file")?;
+    let json = serde_json::to_vec_pretty(&final_json).context("Failed to serialize JSON")?;
+    output::write(out_json_path, &json)?;
 
     Ok(())
 }

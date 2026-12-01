@@ -1,17 +1,22 @@
 use anyhow::{Context, Result};
 use filetime::{FileTime, set_file_mtime};
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use tar::{Archive, EntryType};
 
+use super::output::OutputFile;
 use super::path::PathMapper;
 
 /// Extracts a tar archive into a directory.
 ///
 /// Regular files and directories are extracted with their modification time
-/// preserved. Symlinks with safe relative targets are extracted on Unix; they
-/// are silently skipped on Windows. Hardlinks and special files are skipped
+/// and, on Unix, their permission bits, limited by the umask as `tar` does
+/// for normal users. The owner always keeps read and write access, plus
+/// execute on directories. Existing directories keep their permissions.
+///
+/// Symlinks with safe relative targets are extracted on Unix; they are
+/// silently skipped on Windows. Hardlinks and special files are skipped
 /// with a warning. Entry paths must stay relative: paths containing `..`,
 /// absolute roots, or Windows prefixes are rejected and skipped with a warning.
 ///
@@ -72,43 +77,17 @@ pub fn safe_extract_tar(
 
         match entry.header().entry_type() {
             EntryType::Regular => {
-                if let Ok(meta) = fs::symlink_metadata(&dest_path) {
-                    if meta.is_dir() {
-                        fs::remove_dir_all(&dest_path).with_context(|| {
-                            format!(
-                                "Failed to remove existing directory to make room for '{}'",
-                                dest_path.display()
-                            )
-                        })?;
-                    } else {
-                        let _ = fs::remove_file(&dest_path);
-                    }
-                }
-                if let Some(parent) = dest_path.parent() {
-                    fs::create_dir_all(parent).with_context(|| {
-                        format!(
-                            "Failed to create parent directory for '{}'",
-                            dest_path.display()
-                        )
-                    })?;
-                }
-                let mut out = File::create(&dest_path)
-                    .with_context(|| format!("Failed to create file '{}'", dest_path.display()))?;
+                let mode = entry.header().mode().map_or(0o666, |m| m & 0o777 | 0o600);
+                let mut out = OutputFile::create_with_mode(&dest_path, mode)?;
                 io::copy(&mut entry, &mut out).with_context(|| {
                     format!("Failed to extract tar entry to '{}'", dest_path.display())
                 })?;
-                drop(out);
-                if let Ok(mtime) = entry.header().mtime()
-                    && mtime > 0
-                {
-                    set_file_mtime(&dest_path, FileTime::from_unix_time(mtime as i64, 0))
-                        .with_context(|| {
-                            format!("Failed to set mtime on '{}'", dest_path.display())
-                        })?;
-                }
+                let mtime = entry.header().mtime().ok().filter(|&t| t > 0);
+                out.commit(mtime.map(|t| FileTime::from_unix_time(t as i64, 0)))?;
             }
             EntryType::Directory => {
-                fs::create_dir_all(&dest_path).with_context(|| {
+                let mode = entry.header().mode().map_or(0o777, |m| m & 0o777 | 0o700);
+                create_dir_with_mode(&dest_path, mode).with_context(|| {
                     format!("Failed to create directory '{}'", dest_path.display())
                 })?;
                 if let Ok(mtime) = entry.header().mtime()
@@ -189,6 +168,26 @@ pub fn safe_extract_tar(
     }
 
     Ok(())
+}
+
+/// Creates a directory with the given permission bits on Unix, limited by
+/// the umask. An existing directory keeps its permissions.
+fn create_dir_with_mode(path: &Path, mode: u32) -> io::Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    match builder.create(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        result => result,
+    }
 }
 
 #[cfg(test)]
@@ -395,6 +394,47 @@ mod tests {
         safe_extract_tar(tar_data2.as_slice(), &out_dir, "com.example", &|_| {}).unwrap();
         assert!(out_dir.join("foo").is_file());
         assert_eq!(fs::read_to_string(out_dir.join("foo")).unwrap(), "replaced");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_safe_extract_tar_applies_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+
+        let mut buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut buf);
+            let mut append = |path: &str, entry_type: EntryType, mode: u32| {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(0);
+                header.set_entry_type(entry_type);
+                header.set_mode(mode);
+                builder
+                    .append_data(&mut header, Path::new(path), b"" as &[u8])
+                    .unwrap();
+            };
+            append("apps/com.example/private/", EntryType::Directory, 0o700);
+            append("apps/com.example/private/file", EntryType::Regular, 0o600);
+            append("apps/com.example/no_access", EntryType::Regular, 0o000);
+            append("apps/com.example/setuid", EntryType::Regular, 0o4600);
+            builder.finish().unwrap();
+        }
+
+        safe_extract_tar(buf.as_slice(), &out_dir, "com.example", &|_| {}).unwrap();
+
+        let mode = |path: &str| {
+            fs::metadata(out_dir.join(path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode("private"), 0o700);
+        assert_eq!(mode("private/file"), 0o600);
+        assert_eq!(mode("no_access"), 0o600);
+        assert_eq!(mode("setuid"), 0o600);
     }
 
     #[test]
