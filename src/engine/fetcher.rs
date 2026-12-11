@@ -61,28 +61,43 @@ impl AppChunkFetcher {
     }
 }
 
+/// Returns the on-disk blob path for an app chunk by looking it up in `blobs`.
+pub fn app_chunk_path(
+    repo_path: &Path,
+    blobs: &HashMap<String, AppBlobMeta>,
+    chunk_id: AppChunkId,
+) -> Result<PathBuf> {
+    let chunk_id_hex = chunk_id.to_string();
+
+    let blob_meta = blobs.get(&chunk_id_hex).ok_or_else(|| {
+        anyhow!(
+            "Blob metadata not found in snapshot for chunk ID {}",
+            chunk_id_hex
+        )
+    })?;
+
+    let blob_id: BlobId = blob_meta
+        .id
+        .as_slice()
+        .try_into()
+        .with_context(|| format!("Invalid blob ID format for chunk {}", chunk_id_hex))?;
+    let blob_id_hex = blob_id.to_string();
+
+    Ok(repo_path.join(&blob_id_hex[..2]).join(&blob_id_hex))
+}
+
+/// Returns the on-disk file path for a file chunk.
+pub fn file_chunk_path(repo_path: &Path, chunk_id: FileChunkId) -> PathBuf {
+    let chunk_id_hex = chunk_id.to_string();
+    repo_path.join(&chunk_id_hex[..2]).join(&chunk_id_hex)
+}
+
 impl ChunkFetcher for AppChunkFetcher {
     type ChunkId = AppChunkId;
 
     /// Looks up the on-disk blob ID of the chunk in the snapshot metadata.
     fn chunk_path(&self, chunk_id: Self::ChunkId) -> Result<PathBuf> {
-        let chunk_id_hex = chunk_id.to_string();
-
-        let blob_meta = self.blobs.get(&chunk_id_hex).ok_or_else(|| {
-            anyhow!(
-                "Blob metadata not found in snapshot for chunk ID {}",
-                chunk_id_hex
-            )
-        })?;
-
-        let blob_id: BlobId = blob_meta
-            .id
-            .as_slice()
-            .try_into()
-            .with_context(|| format!("Invalid blob ID format for chunk {}", chunk_id_hex))?;
-        let blob_id_hex = blob_id.to_string();
-
-        Ok(self.repo_path.join(&blob_id_hex[..2]).join(&blob_id_hex))
+        app_chunk_path(&self.repo_path, &self.blobs, chunk_id)
     }
 
     /// Fetches a single app data chunk by its ID.
@@ -142,8 +157,7 @@ impl ChunkFetcher for FileChunkFetcher {
 
     /// The chunk file is named after the chunk ID.
     fn chunk_path(&self, chunk_id: Self::ChunkId) -> Result<PathBuf> {
-        let chunk_id_hex = chunk_id.to_string();
-        Ok(self.repo_path.join(&chunk_id_hex[..2]).join(&chunk_id_hex))
+        Ok(file_chunk_path(&self.repo_path, chunk_id))
     }
 
     /// Fetches a single file data chunk by its ID.

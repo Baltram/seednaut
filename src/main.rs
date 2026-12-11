@@ -17,7 +17,7 @@ mod util;
 
 use crate::app::AppContext;
 use crate::app::init_context;
-use crate::cli::{Cli, Command, SnapshotSelector};
+use crate::cli::{Cli, Command, ListArgs, SnapshotSelector};
 use crate::commands::extract::{extract_snapshots, validate_extract_args};
 use crate::commands::inspect::inspect_snapshots;
 use crate::commands::list::list_snapshots;
@@ -63,7 +63,7 @@ fn regex_filter_validator(
 /// Runs the application in command-line mode based on parsed arguments.
 fn run_command_mode(cli: Cli) -> Result<()> {
     let input_path = match &cli.command {
-        Command::List(s) => s.path.clone(),
+        Command::List(args) => args.selector.path.clone(),
         Command::Inspect(s) => s.path.clone(),
         Command::Verify(s) => s.path.clone(),
         Command::Extract(args) => {
@@ -75,7 +75,7 @@ fn run_command_mode(cli: Cli) -> Result<()> {
     let context = init_context(input_path)?;
 
     match cli.command {
-        Command::List(selector) => list_snapshots(&context, &selector),
+        Command::List(args) => list_snapshots(&context, &args),
         Command::Inspect(selector) => inspect_snapshots(&context, &selector),
         Command::Verify(selector) => verify_snapshots(&context, &selector),
         Command::Extract(args) => extract_snapshots(&context, &args),
@@ -134,9 +134,12 @@ fn run_interactive_mode(initial_path: Option<PathBuf>) -> Result<()> {
                 action_ran = true;
                 list_snapshots(
                     &context,
-                    &SnapshotSelector {
-                        path: context.input_path.clone(),
-                        snapshots: vec![],
+                    &ListArgs {
+                        selector: SnapshotSelector {
+                            path: context.input_path.clone(),
+                            snapshots: vec![],
+                        },
+                        referenced: false,
                     },
                 )
             }

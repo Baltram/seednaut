@@ -48,6 +48,149 @@ fn list_shows_both_snapshots() {
 }
 
 #[test]
+fn list_referenced_prints_sorted_deduplicated_repo_files() {
+    let fx = Fixture::standard();
+
+    // Unreferenced files in the repositories must not appear in the output.
+    let orphan_app = fx.root.join(APP_REPO_ID).join("ff").join("ff".repeat(32));
+    fs::create_dir_all(orphan_app.parent().unwrap()).unwrap();
+    fs::write(&orphan_app, b"orphan").unwrap();
+    let orphan_file = fx
+        .root
+        .join(format!("{FILE_REPO_ID}.sv"))
+        .join("ee")
+        .join("ee".repeat(32));
+    fs::create_dir_all(orphan_file.parent().unwrap()).unwrap();
+    fs::write(&orphan_file, b"orphan").unwrap();
+
+    let mut expected_app = vec![
+        fx.app_snapshot.clone(),
+        fx.chunks.kv_db.clone(),
+        fx.chunks.full_tar_part1.clone(),
+        fx.chunks.full_tar_part2.clone(),
+        fx.chunks.shared_apk.clone(),
+        fx.chunks.full_split_apk.clone(),
+        fx.chunks.icon.clone(),
+    ];
+    let mut expected_file = vec![
+        fx.file_snapshot.clone(),
+        fx.chunks.media_part1.clone(),
+        fx.chunks.media_part2.clone(),
+        fx.chunks.document.clone(),
+        fx.chunks.zip.clone(),
+    ];
+    let mut expected_all = expected_app.clone();
+    expected_all.extend(expected_file.iter().cloned());
+
+    let sort_display = |paths: &mut [PathBuf]| -> Vec<String> {
+        paths.sort_by(|a, b| {
+            a.as_os_str()
+                .as_encoded_bytes()
+                .cmp(b.as_os_str().as_encoded_bytes())
+        });
+        paths.iter().map(|p| p.display().to_string()).collect()
+    };
+
+    let expected_all_sorted = sort_display(&mut expected_all);
+    let expected_app_sorted = sort_display(&mut expected_app);
+    let expected_file_sorted = sort_display(&mut expected_file);
+
+    let r = run_cmd("list", &fx.root, &["--referenced"], MNEMONIC);
+    assert!(r.success(), "{r:?}");
+    let actual: Vec<&str> = r.stdout.lines().collect();
+    assert_eq!(actual, expected_all_sorted, "{r:?}");
+
+    let r = run_cmd("list", &fx.root, &["--referenced", "1"], MNEMONIC);
+    assert!(r.success(), "{r:?}");
+    let actual: Vec<&str> = r.stdout.lines().collect();
+    assert_eq!(actual, expected_app_sorted, "{r:?}");
+
+    let r = run_cmd("list", &fx.root, &["--referenced", "2"], MNEMONIC);
+    assert!(r.success(), "{r:?}");
+    let actual: Vec<&str> = r.stdout.lines().collect();
+    assert_eq!(actual, expected_file_sorted, "{r:?}");
+
+    // Removing a chunk file on disk still lists it without error.
+    fs::remove_file(&fx.chunks.document).unwrap();
+    let r = run_cmd("list", &fx.root, &["--referenced", "2"], MNEMONIC);
+    assert!(r.success(), "{r:?}");
+    assert_eq!(
+        r.stdout.lines().collect::<Vec<_>>(),
+        expected_file_sorted,
+        "{r:?}"
+    );
+
+    // Cross-snapshot deduplication: a second snapshot reusing shared_apk adds
+    // only its own snapshot file, not a duplicate blob line.
+    add_app_snapshot_with_shared_apk(&fx, true);
+    let r = run_cmd("list", &fx.root, &["--referenced"], MNEMONIC);
+    assert!(r.success(), "{r:?}");
+    let actual: Vec<&str> = r.stdout.lines().collect();
+    assert_eq!(actual.len(), expected_all_sorted.len() + 1, "{r:?}");
+    assert_eq!(
+        actual
+            .iter()
+            .filter(|&&l| l == fx.chunks.shared_apk.to_str().unwrap())
+            .count(),
+        1,
+        "{r:?}"
+    );
+
+    // Unloadable snapshots warn on stderr and do not fail `list --referenced`.
+    write_minimal_app_snapshot(
+        &fx.root,
+        "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
+        OTHER_MNEMONIC,
+        APP_SNAPSHOT_TIME + 2000,
+    );
+    let r = run_cmd("list", &fx.root, &["--referenced"], MNEMONIC);
+    assert!(r.success(), "{r:?}");
+    assert_eq!(
+        r.stdout.lines().count(),
+        expected_all_sorted.len() + 1,
+        "{r:?}"
+    );
+    assert!(
+        r.stderr
+            .contains("Skipped 1 snapshot(s) encrypted with a different mnemonic."),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn list_referenced_fails_without_output_on_missing_blob_metadata() {
+    let fx = Fixture::standard();
+    let repo = AppRepoWriter::new(&fx.root, APP_REPO_ID, &Keys::from_mnemonic(MNEMONIC));
+    let mut apps = std::collections::HashMap::new();
+    apps.insert(
+        "org.example.broken".to_string(),
+        pb::seedvault::snapshot::App {
+            chunk_ids: vec![vec![0xAB; 32]],
+            ..Default::default()
+        },
+    );
+    repo.write_snapshot(pb::seedvault::Snapshot {
+        version: 2,
+        token: APP_SNAPSHOT_TIME + 1000,
+        name: "Broken".into(),
+        apps,
+        ..Default::default()
+    });
+
+    // All snapshots fails with empty stdout.
+    let r = run_cmd("list", &fx.root, &["--referenced"], MNEMONIC);
+    assert!(!r.success(), "{r:?}");
+    assert!(r.stdout.is_empty(), "{r:?}");
+    assert!(r.stderr.contains("org.example.broken"), "{r:?}");
+    assert!(r.stderr.contains("Blob metadata not found"), "{r:?}");
+
+    // Selecting only an intact snapshot still succeeds.
+    let r = run_cmd("list", &fx.root, &["--referenced", "2"], MNEMONIC);
+    assert!(r.success(), "{r:?}");
+    assert!(!r.stdout.is_empty(), "{r:?}");
+}
+
+#[test]
 fn inspect_shows_packages_and_files() {
     let fx = Fixture::standard();
     let r = run_cmd("inspect", &fx.root, &[], MNEMONIC);

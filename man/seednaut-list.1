@@ -4,10 +4,15 @@
 .SH NAME
 seednaut\-list \- List available snapshots
 .SH SYNOPSIS
-\fBseednaut list\fR <\fIPATH\fR> [\fISNAPSHOTS\fR] 
+\fBseednaut list\fR [\fB\-\-referenced\fR] <\fIPATH\fR> [\fISNAPSHOTS\fR] 
 .SH DESCRIPTION
 List available snapshots
+.PP
+With \-\-referenced, prints every repository file referenced by the selected snapshots (snapshot, blob, and chunk files), sorted and deduplicated. Snapshots that could not be loaded are not included, so files only they reference are not listed.
 .SH OPTIONS
+.TP
+\fB\-\-referenced\fR
+Print referenced repository files instead of snapshots, one per line
 .TP
 <\fIPATH\fR>
 The input path (snapshot file or directory)

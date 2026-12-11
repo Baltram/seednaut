@@ -67,7 +67,11 @@ Seednaut can also be used directly via the following commands.
 
 List snapshots:
 ```bash
+# List all snapshots
 seednaut list /path/to/.SeedVaultAndroidBackup
+
+# List every repository file referenced by the snapshots
+seednaut list /path/to/.SeedVaultAndroidBackup --referenced
 ```
 
 Inspect snapshot contents:

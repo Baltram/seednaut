@@ -26,8 +26,13 @@ pub struct Cli {
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
     /// List available snapshots
+    ///
+    /// With --referenced, prints every repository file referenced by the selected
+    /// snapshots (snapshot, blob, and chunk files), sorted and deduplicated.
+    /// Snapshots that could not be loaded are not included, so files only they
+    /// reference are not listed.
     #[command(arg_required_else_help = true)]
-    List(SnapshotSelector),
+    List(ListArgs),
     /// Inspect the contents of snapshots (packages, files)
     #[command(arg_required_else_help = true)]
     Inspect(SnapshotSelector),
@@ -55,6 +60,17 @@ pub struct SnapshotSelector {
     /// Indices of snapshots to target. If omitted, all snapshots are targeted.
     #[arg(required = false)]
     pub snapshots: Vec<u32>,
+}
+
+/// Arguments for the 'list' command.
+#[derive(Args, Debug, Clone)]
+pub struct ListArgs {
+    #[command(flatten)]
+    pub selector: SnapshotSelector,
+
+    /// Print referenced repository files instead of snapshots, one per line
+    #[arg(long)]
+    pub referenced: bool,
 }
 
 /// Arguments for the 'extract' command.

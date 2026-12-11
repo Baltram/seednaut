@@ -1,10 +1,93 @@
 use crate::AppContext;
-use crate::cli::SnapshotSelector;
-use crate::engine::types::{RawSnapshot, SnapshotInfo};
-use anyhow::Result;
-use std::collections::BTreeMap;
+use crate::cli::ListArgs;
+use crate::engine::fetcher;
+use crate::engine::types::{AppChunkId, FileChunkId, RawSnapshot, SnapshotInfo};
+use anyhow::{Context, Result};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufWriter, Write};
 use std::path::{self, PathBuf};
+use std::str::FromStr;
+
+fn write_paths(paths: &[PathBuf]) -> io::Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
+    for path in paths {
+        #[cfg(unix)]
+        {
+            out.write_all(path.as_os_str().as_encoded_bytes())?;
+            out.write_all(b"\n")?;
+        }
+        #[cfg(not(unix))]
+        writeln!(out, "{}", path.display())?;
+    }
+    out.flush()
+}
+
+/// Prints every repository file referenced by `snapshots`, sorted and deduplicated.
+fn list_referenced_files(snapshots: &[&SnapshotInfo]) -> Result<()> {
+    let mut paths: HashSet<PathBuf> = HashSet::new();
+
+    for s in snapshots {
+        paths.insert(s.snapshot_path.clone());
+        match &s.raw_snapshot {
+            RawSnapshot::App(snapshot) => {
+                let mut add_app_chunk = |bytes: &[u8], label: &str| -> Result<()> {
+                    let id = AppChunkId::try_from(bytes).with_context(|| {
+                        format!("Invalid chunk ID for {label} in snapshot {}", s.index)
+                    })?;
+                    let path = fetcher::app_chunk_path(&s.repo_path, &snapshot.blobs, id)
+                        .with_context(|| {
+                            format!("Failed to resolve {label} in snapshot {}", s.index)
+                        })?;
+                    paths.insert(path);
+                    Ok(())
+                };
+
+                for bytes in &snapshot.icon_chunk_ids {
+                    add_app_chunk(bytes, "snapshot icons")?;
+                }
+                for (pkg_name, app_meta) in &snapshot.apps {
+                    for bytes in &app_meta.chunk_ids {
+                        add_app_chunk(bytes, pkg_name)?;
+                    }
+                    if let Some(apk) = &app_meta.apk {
+                        for split in &apk.splits {
+                            let label = format!("{pkg_name} split '{}'", split.name);
+                            for bytes in &split.chunk_ids {
+                                add_app_chunk(bytes, &label)?;
+                            }
+                        }
+                    }
+                }
+            }
+            RawSnapshot::File(snapshot) => {
+                for chunk_hex in snapshot
+                    .media_files
+                    .iter()
+                    .flat_map(|f| &f.chunk_ids)
+                    .chain(snapshot.document_files.iter().flat_map(|f| &f.chunk_ids))
+                {
+                    let id = FileChunkId::from_str(chunk_hex).with_context(|| {
+                        format!("Invalid chunk ID '{chunk_hex}' in snapshot {}", s.index)
+                    })?;
+                    paths.insert(fetcher::file_chunk_path(&s.repo_path, id));
+                }
+            }
+        }
+    }
+
+    let mut sorted: Vec<PathBuf> = paths.into_iter().collect();
+    sorted.sort_unstable_by(|a, b| {
+        a.as_os_str()
+            .as_encoded_bytes()
+            .cmp(b.as_os_str().as_encoded_bytes())
+    });
+
+    match write_paths(&sorted) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
 
 fn write_list_output(
     input_path: &std::path::Path,
@@ -110,8 +193,12 @@ fn write_list_output(
 }
 
 /// Lists the given snapshots, showing their timestamp, type, name, and location.
-pub fn list_snapshots(ctx: &AppContext, selector: &SnapshotSelector) -> Result<()> {
-    let snapshots_to_show: Vec<&SnapshotInfo> = ctx.select_snapshots(&selector.snapshots)?;
+pub fn list_snapshots(ctx: &AppContext, args: &ListArgs) -> Result<()> {
+    let snapshots_to_show: Vec<&SnapshotInfo> = ctx.select_snapshots(&args.selector.snapshots)?;
+
+    if args.referenced {
+        return list_referenced_files(&snapshots_to_show);
+    }
 
     let mut out = BufWriter::new(io::stdout().lock());
     match write_list_output(&ctx.input_path, &snapshots_to_show, &mut out) {
