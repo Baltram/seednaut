@@ -62,19 +62,26 @@ where
     Ok(())
 }
 
+fn apk_split_filename(name: &str) -> Result<String> {
+    safe_path::validate_single_component(name)?;
+    if matches!(
+        name,
+        "org.calyxos.seedvault.BASE_SPLIT" | "app.grapheneos.seedvault.BASE_SPLIT" | "BASE_SPLIT"
+    ) {
+        Ok("base.apk".to_string())
+    } else {
+        let split_name_norm = safe_path::normalize_component(OsStr::new(name));
+        Ok(format!("{}.apk", split_name_norm.to_string_lossy()))
+    }
+}
+
 /// Reassembles and writes all splits of an APK to a directory.
 pub fn reassemble_apk(apk_meta: &ApkMeta, fetcher: &AppChunkFetcher, out_dir: &Path) -> Result<()> {
     fs::create_dir_all(out_dir)
         .with_context(|| format!("Failed to create output directory for APK: {:?}", out_dir))?;
 
     for split in &apk_meta.splits {
-        safe_path::validate_single_component(&split.name)?;
-        let split_name_norm = safe_path::normalize_component(OsStr::new(&split.name));
-        let filename = if split.name == "BASE_SPLIT" {
-            "base.apk".to_string()
-        } else {
-            format!("{}.apk", split_name_norm.to_string_lossy())
-        };
+        let filename = apk_split_filename(&split.name)?;
         let out_path = out_dir.join(&filename);
 
         let chunk_ids: Vec<AppChunkId> = split
@@ -163,5 +170,20 @@ mod tests {
             .unwrap();
 
         assert_eq!(output, vec![0xAA, 0xBB, 0xCC]);
+    }
+
+    #[test]
+    fn test_apk_split_filename() {
+        assert_eq!(
+            apk_split_filename("org.calyxos.seedvault.BASE_SPLIT").unwrap(),
+            "base.apk"
+        );
+        assert_eq!(
+            apk_split_filename("app.grapheneos.seedvault.BASE_SPLIT").unwrap(),
+            "base.apk"
+        );
+        assert_eq!(apk_split_filename("BASE_SPLIT").unwrap(), "base.apk");
+        assert_eq!(apk_split_filename("config.en").unwrap(), "config.en.apk");
+        assert!(apk_split_filename("../evil").is_err());
     }
 }

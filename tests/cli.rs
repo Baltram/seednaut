@@ -211,7 +211,7 @@ fn add_app_snapshot_with_shared_apk(fx: &Fixture, reuse_blob: bool) {
         pb::seedvault::snapshot::App {
             apk: Some(pb::seedvault::snapshot::Apk {
                 splits: vec![pb::seedvault::snapshot::Split {
-                    name: "BASE_SPLIT".into(),
+                    name: "org.calyxos.seedvault.BASE_SPLIT".into(),
                     chunk_ids: vec![chunk],
                 }],
                 ..Default::default()
@@ -510,7 +510,7 @@ fn app_chunk_with_padding_in_second_segment() {
         pb::seedvault::snapshot::App {
             apk: Some(pb::seedvault::snapshot::Apk {
                 splits: vec![pb::seedvault::snapshot::Split {
-                    name: "BASE_SPLIT".into(),
+                    name: "app.grapheneos.seedvault.BASE_SPLIT".into(),
                     chunk_ids: vec![chunk],
                 }],
                 ..Default::default()

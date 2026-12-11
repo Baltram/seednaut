@@ -416,7 +416,7 @@ impl Fixture {
         let (icon_chunk, icon) = app.add_chunk(ICON_DATA);
 
         let base_split = Split {
-            name: "BASE_SPLIT".into(),
+            name: "org.calyxos.seedvault.BASE_SPLIT".into(),
             chunk_ids: vec![shared_apk_chunk.clone()],
         };
         let mut apps = HashMap::new();
