@@ -1,12 +1,13 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose};
-use rusqlite::{Connection, types::ValueRef};
+use rusqlite::{Connection, MAIN_DB, types::ValueRef};
 use serde_json::{Map, Value as JsonValue, json};
-use std::io::Write;
+use std::borrow::Cow;
 use std::path::Path;
-use tempfile::NamedTempFile;
 
 use super::output;
+
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 /// Quotes a SQLite identifier safely by doubling embedded double quotes.
 fn quote_identifier(ident: &str) -> String {
@@ -17,18 +18,36 @@ fn quote_identifier(ident: &str) -> String {
 ///
 /// Blob data is encoded as a Base64 string within a special JSON object: `{"__base64": "..."}`.
 pub fn export_sqlite_to_json(db_bytes: &[u8], out_json_path: &Path) -> Result<()> {
-    let mut temp_db_file =
-        NamedTempFile::new().context("Failed to create temporary file for SQLite DB")?;
-    temp_db_file
-        .write_all(db_bytes)
-        .context("Failed to write SQLite bytes to temporary file")?;
-    temp_db_file
-        .flush()
-        .context("Failed to flush SQLite bytes to temporary file")?;
-    let temp_db_path = temp_db_file.into_temp_path();
+    let mut conn =
+        Connection::open_in_memory().context("Failed to open in-memory SQLite database")?;
 
-    let conn = Connection::open(&temp_db_path)
-        .context("Failed to open SQLite database from temporary file")?;
+    if !db_bytes.is_empty() {
+        if db_bytes.len() > i32::MAX as usize {
+            bail!(
+                "SQLite database is too large to load into memory ({} bytes)",
+                db_bytes.len()
+            );
+        }
+        // SQLite's memdb VFS rejects WAL-mode headers (format version 2); switch
+        // them to legacy journal mode (1) on the read-only in-memory buffer.
+        let bytes: Cow<'_, [u8]> = if db_bytes.len() >= 100
+            && &db_bytes[..16] == SQLITE_MAGIC
+            && (db_bytes[18] == 2 || db_bytes[19] == 2)
+        {
+            let mut copy = db_bytes.to_vec();
+            if copy[18] == 2 {
+                copy[18] = 1;
+            }
+            if copy[19] == 2 {
+                copy[19] = 1;
+            }
+            Cow::Owned(copy)
+        } else {
+            Cow::Borrowed(db_bytes)
+        };
+        conn.deserialize_read_exact(MAIN_DB, &mut &bytes[..], bytes.len(), true)
+            .context("Failed to load SQLite database into memory")?;
+    }
 
     let mut tables_stmt = conn.prepare(
         "SELECT name
@@ -143,6 +162,44 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&json_content)?;
 
         assert_eq!(json["tables"]["odd\"table"][0]["value"], "hello");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_export_wal_database_to_json() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let db_path = temp_dir.path().join("wal.db");
+
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.execute("CREATE TABLE kv (k TEXT, v TEXT)", [])?;
+            conn.execute("INSERT INTO kv VALUES ('a', '1')", [])?;
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        }
+
+        let db_bytes = fs::read(&db_path)?;
+        assert_eq!((db_bytes[18], db_bytes[19]), (2, 2));
+
+        let json_path = temp_dir.path().join("wal.json");
+        export_sqlite_to_json(&db_bytes, &json_path)?;
+
+        let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&json_path)?)?;
+        assert_eq!(json["tables"]["kv"][0]["k"], "a");
+        assert_eq!(json["tables"]["kv"][0]["v"], "1");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_export_empty_database_to_json() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let json_path = temp_dir.path().join("empty.json");
+        export_sqlite_to_json(&[], &json_path)?;
+
+        let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&json_path)?)?;
+        assert_eq!(json, json!({ "tables": {} }));
 
         Ok(())
     }
