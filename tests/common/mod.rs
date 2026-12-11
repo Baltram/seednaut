@@ -662,7 +662,7 @@ fn build_full_tar(package: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 /// Builds an uncompressed zip with the given entry names.
-fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+pub fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);

@@ -62,7 +62,7 @@ fn inspect_shows_packages_and_files() {
         "{r:?}"
     );
     for file in &fx.files {
-        let line = format!("  - {}", native(file.relative_path).display());
+        let line = format!("  - {}", file.relative_path);
         assert!(r.stdout.contains(&line), "missing '{line}' in {r:?}");
     }
 }
@@ -186,8 +186,7 @@ fn verify_names_failures_and_causes() {
     );
     assert!(r.stderr.contains(&corrupted), "{r:?}");
     let missing = format!(
-        "  - ERROR: Verification failed for {}: Chunk file {} is missing",
-        native("DCIM/Camera/IMG_0001.jpg").display(),
+        "  - ERROR: Verification failed for DCIM/Camera/IMG_0001.jpg: Chunk file {} is missing",
         fx.chunks.media_part1.display()
     );
     assert!(r.stderr.contains(&missing), "{r:?}");
@@ -450,6 +449,30 @@ fn extract_match_filters_packages_and_files() {
 }
 
 #[test]
+fn extract_match_uses_forward_slashes() {
+    let fx = Fixture::standard();
+    let out = fx.out_dir("out");
+    let r = run_cmd(
+        "extract",
+        &fx.root,
+        &[
+            "2",
+            "--match",
+            "DCIM/Camera",
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        MNEMONIC,
+    );
+    assert!(r.success(), "{r:?}");
+
+    let files = find_subdir(&out, "2_files_");
+    assert!(files.join(native("DCIM/Camera/IMG_0001.jpg")).is_file());
+    assert!(!files.join("Documents").exists());
+    assert!(!files.join("Download").exists());
+}
+
+#[test]
 fn extract_selected_snapshot_only() {
     let fx = Fixture::standard();
     let out = fx.out_dir("out");
@@ -575,11 +598,7 @@ fn add_file_snapshot_with_invalid_entries(fx: &Fixture) {
     };
     repo.write_snapshot(&pb::calyxos::BackupSnapshot {
         name: "Invalid".into(),
-        media_files: vec![
-            entry("good.jpg", 0),
-            entry("we\\ird.jpg", 0),
-            entry("neg.jpg", -1),
-        ],
+        media_files: vec![entry("good.jpg", 0), entry("..", 0), entry("neg.jpg", -1)],
         time_start: 1_650_000_000_000,
         ..Default::default()
     });
@@ -605,7 +624,7 @@ fn extract_fails_invalid_entries_individually() {
     );
     assert!(
         r.stderr
-            .contains("  - Pictures/we\\ird.jpg: Unsafe media file name: "),
+            .contains("  - Pictures/..: Unsafe media file name: "),
         "{r:?}"
     );
     assert!(
@@ -655,7 +674,7 @@ fn extract_reports_every_file_of_a_missing_zip_chunk() {
     );
     assert!(!r.success(), "{r:?}");
     for file in ["Documents/small_a.txt", "Download/small_b.txt"] {
-        let line = format!("  - {}: zip chunk ", native(file).display());
+        let line = format!("  - {file}: zip chunk ");
         assert!(r.stderr.contains(&line), "{file}: {r:?}");
     }
     assert!(r.stderr.contains("is missing"), "{r:?}");
@@ -668,6 +687,256 @@ fn extract_reports_every_file_of_a_missing_zip_chunk() {
         r.stderr.contains("Extraction completed with 2 error(s)"),
         "{r:?}"
     );
+}
+
+#[test]
+fn extract_clashing_regular_and_zipped_files_in_snapshot_order() {
+    let fx = Fixture::standard();
+    let repo = FileRepoWriter::new(&fx.root, FILE_REPO_ID, &Keys::from_mnemonic(MNEMONIC));
+    let (zip1, _) = repo.add_chunk(&build_zip(&[("1", b"first-zip")]));
+    let (reg, _) = repo.add_chunk(b"second-regular");
+    let (zip2, _) = repo.add_chunk(&build_zip(&[("1", b"third-zip")]));
+
+    repo.write_snapshot(&pb::calyxos::BackupSnapshot {
+        name: "Clashes".into(),
+        media_files: vec![
+            pb::calyxos::BackupMediaFile {
+                name: "dup.txt".into(),
+                path: "Documents".into(),
+                chunk_ids: vec![zip1],
+                zip_index: 1,
+                ..Default::default()
+            },
+            pb::calyxos::BackupMediaFile {
+                name: "dup.txt".into(),
+                path: "Documents".into(),
+                chunk_ids: vec![reg],
+                ..Default::default()
+            },
+        ],
+        document_files: vec![pb::calyxos::BackupDocumentFile {
+            name: "dup.txt".into(),
+            path: "Documents".into(),
+            chunk_ids: vec![zip2],
+            zip_index: 1,
+            ..Default::default()
+        }],
+        time_start: 1_650_000_000_000,
+        ..Default::default()
+    });
+
+    let out = fx.out_dir("out");
+    let r = run_cmd(
+        "extract",
+        &fx.root,
+        &["2", "--out", out.to_str().unwrap()],
+        MNEMONIC,
+    );
+    assert!(r.success(), "{r:?}");
+
+    let files = find_subdir(&out, "2_files_");
+    assert_file_eq(&files.join(native("Documents/dup.txt")), b"first-zip");
+    assert_file_eq(
+        &files.join(native("Documents/dup (2).txt")),
+        b"second-regular",
+    );
+    assert_file_eq(&files.join(native("Documents/dup (3).txt")), b"third-zip");
+}
+
+#[test]
+fn extract_separates_non_primary_volumes() {
+    let fx = Fixture::standard();
+    let repo = FileRepoWriter::new(&fx.root, FILE_REPO_ID, &Keys::from_mnemonic(MNEMONIC));
+    let (primary_chunk, _) = repo.add_chunk(b"internal");
+    let (root_clash_chunk, _) = repo.add_chunk(b"root-file-same-name-as-volume");
+    let (sd_photo_chunk, sd_photo_path) = repo.add_chunk(b"sdcard-photo");
+    let (sd_doc_chunk, _) = repo.add_chunk(b"sdcard-doc");
+
+    repo.write_snapshot(&pb::calyxos::BackupSnapshot {
+        name: "Volumes".into(),
+        media_files: vec![
+            pb::calyxos::BackupMediaFile {
+                name: "1a2b-3c4d".into(),
+                path: "".into(),
+                chunk_ids: vec![root_clash_chunk],
+                ..Default::default()
+            },
+            pb::calyxos::BackupMediaFile {
+                name: "IMG_0001.jpg".into(),
+                path: "DCIM/Camera".into(),
+                chunk_ids: vec![primary_chunk],
+                ..Default::default()
+            },
+            pb::calyxos::BackupMediaFile {
+                name: "IMG_0001.jpg".into(),
+                path: "DCIM/Camera".into(),
+                volume: "1a2b-3c4d".into(),
+                chunk_ids: vec![sd_photo_chunk],
+                ..Default::default()
+            },
+            pb::calyxos::BackupMediaFile {
+                name: "evil.jpg".into(),
+                path: "DCIM".into(),
+                volume: "../escape".into(),
+                chunk_ids: vec![],
+                ..Default::default()
+            },
+        ],
+        document_files: vec![pb::calyxos::BackupDocumentFile {
+            name: "todo.txt".into(),
+            path: "Notes".into(),
+            volume: "1a2b-3c4d".into(),
+            chunk_ids: vec![sd_doc_chunk],
+            ..Default::default()
+        }],
+        time_start: 1_650_000_000_000,
+        ..Default::default()
+    });
+
+    // inspect shows the volume prefix for non-primary files.
+    let inspected = run_cmd("inspect", &fx.root, &["2"], MNEMONIC);
+    assert!(inspected.success(), "{inspected:?}");
+    assert!(
+        inspected
+            .stdout
+            .contains("  - 1a2b-3c4d/DCIM/Camera/IMG_0001.jpg"),
+        "{inspected:?}"
+    );
+    assert!(
+        inspected.stdout.contains("  - 1a2b-3c4d/Notes/todo.txt"),
+        "{inspected:?}"
+    );
+
+    let out = fx.out_dir("out");
+    let r = run_cmd(
+        "extract",
+        &fx.root,
+        &["2", "--out", out.to_str().unwrap()],
+        MNEMONIC,
+    );
+    assert!(!r.success(), "{r:?}");
+    assert!(
+        r.stderr
+            .contains("  - ../escape/DCIM/evil.jpg: Unsafe media file volume: "),
+        "{r:?}"
+    );
+
+    let files = find_subdir(&out, "2_files_");
+    assert_file_eq(
+        &files.join("1a2b-3c4d (2)"),
+        b"root-file-same-name-as-volume",
+    );
+    assert_file_eq(&files.join(native("DCIM/Camera/IMG_0001.jpg")), b"internal");
+    assert_file_eq(
+        &files.join(native("1a2b-3c4d/DCIM/Camera/IMG_0001.jpg")),
+        b"sdcard-photo",
+    );
+    assert_file_eq(
+        &files.join(native("1a2b-3c4d/Notes/todo.txt")),
+        b"sdcard-doc",
+    );
+
+    let out_matched = fx.out_dir("out-matched");
+    let r = run_cmd(
+        "extract",
+        &fx.root,
+        &[
+            "2",
+            "--match",
+            "^1a2b-3c4d/",
+            "--out",
+            out_matched.to_str().unwrap(),
+        ],
+        MNEMONIC,
+    );
+    assert!(r.success(), "{r:?}");
+    let matched = find_subdir(&out_matched, "2_files_");
+    assert_file_eq(
+        &matched.join(native("1a2b-3c4d/DCIM/Camera/IMG_0001.jpg")),
+        b"sdcard-photo",
+    );
+    assert_file_eq(
+        &matched.join(native("1a2b-3c4d/Notes/todo.txt")),
+        b"sdcard-doc",
+    );
+    assert!(!matched.join("DCIM").exists());
+
+    // verify includes the volume prefix when reporting a failed non-primary file.
+    fs::remove_file(&sd_photo_path).unwrap();
+    let verified = run_cmd("verify", &fx.root, &["2"], MNEMONIC);
+    assert!(!verified.success(), "{verified:?}");
+    assert!(
+        verified
+            .stderr
+            .contains("Verification failed for 1a2b-3c4d/DCIM/Camera/IMG_0001.jpg:"),
+        "{verified:?}"
+    );
+}
+
+#[test]
+fn extract_handles_special_chars_and_backslash_without_double_encoding() {
+    let fx = Fixture::standard();
+    let repo = FileRepoWriter::new(&fx.root, FILE_REPO_ID, &Keys::from_mnemonic(MNEMONIC));
+    let (chunk1, _) = repo.add_chunk(b"special");
+    let (chunk2, _) = repo.add_chunk(b"drive-like");
+
+    repo.write_snapshot(&pb::calyxos::BackupSnapshot {
+        name: "Special".into(),
+        media_files: vec![
+            pb::calyxos::BackupMediaFile {
+                name: "100%\\a:b.txt".into(),
+                path: "Notes:2026".into(),
+                chunk_ids: vec![chunk1],
+                ..Default::default()
+            },
+            pb::calyxos::BackupMediaFile {
+                name: "a:b.txt".into(),
+                path: ".".into(),
+                chunk_ids: vec![chunk2],
+                ..Default::default()
+            },
+        ],
+        time_start: 1_650_000_000_000,
+        ..Default::default()
+    });
+
+    let inspected = run_cmd("inspect", &fx.root, &["2"], MNEMONIC);
+    assert!(inspected.success(), "{inspected:?}");
+    assert!(
+        inspected.stdout.contains("  - Notes:2026/100%\\a:b.txt"),
+        "{inspected:?}"
+    );
+    assert!(inspected.stdout.contains("  - a:b.txt"), "{inspected:?}");
+
+    let out = fx.out_dir("out");
+    let r = run_cmd(
+        "extract",
+        &fx.root,
+        &[
+            "2",
+            "--match",
+            r"Notes:2026/100%\\a:b\.txt|^a:b\.txt$",
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        MNEMONIC,
+    );
+    assert!(r.success(), "{r:?}");
+
+    let files = find_subdir(&out, "2_files_");
+    #[cfg(windows)]
+    {
+        assert_file_eq(
+            &files.join("Notes%3A2026").join("100%25%5Ca%3Ab.txt"),
+            b"special",
+        );
+        assert_file_eq(&files.join("a%3Ab.txt"), b"drive-like");
+    }
+    #[cfg(not(windows))]
+    {
+        assert_file_eq(&files.join("Notes:2026").join("100%\\a:b.txt"), b"special");
+        assert_file_eq(&files.join("a:b.txt"), b"drive-like");
+    }
 }
 
 #[test]

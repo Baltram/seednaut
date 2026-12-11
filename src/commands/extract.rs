@@ -19,7 +19,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use zip::ZipArchive;
 
 /// Converts a millisecond timestamp to a modification time, if one is set.
@@ -62,6 +62,13 @@ pub fn extract_snapshots(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
         .transpose()?;
 
     let mut all_errors: Vec<String> = Vec::new();
+    let opts = ExtractOptions {
+        out_dir: &args.out_dir,
+        match_pattern: match_pattern.as_ref(),
+        export_mode: args.export,
+        fs_props: OnceLock::new(),
+        mp: &multi_progress,
+    };
 
     for s_info in snapshots_to_process {
         let time_str = crate::util::date::format_filename(s_info.timestamp);
@@ -87,49 +94,38 @@ pub fn extract_snapshots(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
         };
 
         let (succeeded, snap_errors) = match &s_info.raw_snapshot {
-            RawSnapshot::App(snapshot) => match extract_app_snapshot(
-                ctx,
-                s_info,
-                snapshot,
-                &snapshot_out_dir,
-                match_pattern.as_ref(),
-                args.export,
-                &multi_progress,
-            ) {
-                Ok(result) => result,
-                Err(e) => {
-                    finish(format!(
-                        "{} ({}) - FAILED (setup error)",
-                        s_info.index, s_info.name,
-                    ));
-                    all_errors.push(format!(
-                        "Snapshot {} ({}): {:#}",
-                        s_info.index, s_info.name, e,
-                    ));
-                    continue;
+            RawSnapshot::App(snapshot) => {
+                match extract_app_snapshot(ctx, s_info, snapshot, &snapshot_out_dir, &opts) {
+                    Ok(result) => result,
+                    Err(e) => {
+                        finish(format!(
+                            "{} ({}) - FAILED (setup error)",
+                            s_info.index, s_info.name,
+                        ));
+                        all_errors.push(format!(
+                            "Snapshot {} ({}): {:#}",
+                            s_info.index, s_info.name, e,
+                        ));
+                        continue;
+                    }
                 }
-            },
-            RawSnapshot::File(snapshot) => match extract_file_snapshot(
-                ctx,
-                s_info,
-                snapshot,
-                &snapshot_out_dir,
-                match_pattern.as_ref(),
-                &multi_progress,
-            ) {
-                Ok(result) => result,
-                Err(e) => {
-                    finish(format!(
-                        "{} ({}) - FAILED (setup error)",
-                        s_info.index, s_info.name,
-                    ));
-                    all_errors.push(format!(
-                        "Snapshot {} ({}): {:#}",
-                        s_info.index, s_info.name, e,
-                    ));
-                    continue;
+            }
+            RawSnapshot::File(snapshot) => {
+                match extract_file_snapshot(ctx, s_info, snapshot, &snapshot_out_dir, &opts) {
+                    Ok(result) => result,
+                    Err(e) => {
+                        finish(format!(
+                            "{} ({}) - FAILED (setup error)",
+                            s_info.index, s_info.name,
+                        ));
+                        all_errors.push(format!(
+                            "Snapshot {} ({}): {:#}",
+                            s_info.index, s_info.name, e,
+                        ));
+                        continue;
+                    }
                 }
-            },
+            }
         };
 
         let failed_count = snap_errors.len();
@@ -168,22 +164,36 @@ pub fn extract_snapshots(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
     Ok(())
 }
 
+struct ExtractOptions<'a> {
+    out_dir: &'a Path,
+    match_pattern: Option<&'a Regex>,
+    export_mode: bool,
+    fs_props: OnceLock<safe_path::FsProperties>,
+    mp: &'a MultiProgress,
+}
+
+impl ExtractOptions<'_> {
+    fn fs_props(&self) -> safe_path::FsProperties {
+        *self
+            .fs_props
+            .get_or_init(|| safe_path::FsProperties::probe(self.out_dir))
+    }
+}
+
 fn extract_app_snapshot(
     ctx: &AppContext,
     s_info: &SnapshotInfo,
     snapshot: &pb_seedvault::Snapshot,
     snapshot_out_dir: &Path,
-    match_pattern: Option<&Regex>,
-    export_mode: bool,
-    mp: &MultiProgress,
+    opts: &ExtractOptions<'_>,
 ) -> Result<(usize, Vec<String>)> {
     let packages: Vec<_> = snapshot
         .apps
         .iter()
-        .filter(|(pkg_name, _)| match_pattern.is_none_or(|p| p.is_match(pkg_name)))
+        .filter(|(pkg_name, _)| opts.match_pattern.is_none_or(|p| p.is_match(pkg_name)))
         .collect();
 
-    if packages.is_empty() && match_pattern.is_some() {
+    if packages.is_empty() && opts.match_pattern.is_some() {
         return Ok((0, Vec::new()));
     }
 
@@ -196,7 +206,7 @@ fn extract_app_snapshot(
     let repo_path = s_info.repo_path.clone();
     let app_key = ctx.derived_keys.app_stream_key;
 
-    let pb = mp.add(ProgressBar::new(packages.len() as u64));
+    let pb = opts.mp.add(ProgressBar::new(packages.len() as u64));
     pb.set_style(style::bar_cyan());
     pb.set_prefix(format!("Snapshot {}", s_info.index));
 
@@ -235,7 +245,7 @@ fn extract_app_snapshot(
 
                     match pb_seedvault::snapshot::BackupType::try_from(app_meta.r#type) {
                         Ok(pb_seedvault::snapshot::BackupType::Kv) => {
-                            if export_mode {
+                            if opts.export_mode {
                                 let kv_dir = pkg_dir.join("kv");
                                 fs::create_dir_all(&kv_dir)?;
                                 let out_json = kv_dir.join("export.json");
@@ -252,12 +262,18 @@ fn extract_app_snapshot(
                             }
                         }
                         Ok(pb_seedvault::snapshot::BackupType::Full) => {
-                            if export_mode {
+                            if opts.export_mode {
                                 let data_dir = pkg_dir.join("full").join("data");
                                 let reader =
                                     reassembler::ReassemblingReader::new(fetcher, chunk_ids);
-                                let warn = |w: &str| eprintln_above(mp, w);
-                                tar::safe_extract_tar(reader, &data_dir, pkg_name, &warn)?;
+                                let warn = |w: &str| eprintln_above(opts.mp, w);
+                                tar::safe_extract_tar(
+                                    reader,
+                                    &data_dir,
+                                    pkg_name,
+                                    opts.fs_props(),
+                                    &warn,
+                                )?;
                             } else {
                                 let tar_path = pkg_dir.join("data.tar");
                                 let mut file = OutputFile::create(&tar_path)?;
@@ -299,7 +315,8 @@ fn extract_app_snapshot(
 }
 
 struct FileToExtract<'a> {
-    relative_path: PathBuf,
+    components: Vec<String>,
+    display_path: String,
     dest_path: PathBuf,
     chunk_ids: &'a [String],
     zip_index: i32,
@@ -308,23 +325,28 @@ struct FileToExtract<'a> {
 
 fn build_file_to_extract<'a>(
     kind: &str,
+    volume: &str,
     name: &str,
     path: &str,
     chunk_ids: &'a [String],
     zip_index: i32,
     last_modified: i64,
 ) -> Result<FileToExtract<'a>> {
+    let mut components = Vec::new();
+    if !volume.is_empty() {
+        safe_path::validate_single_component(volume)
+            .with_context(|| format!("Unsafe {kind} file volume"))?;
+        components.push(volume.to_string());
+    }
+
     safe_path::validate_single_component(name)
         .with_context(|| format!("Unsafe {kind} file name"))?;
 
-    let parent = if path.is_empty() || Path::new(path) == Path::new(".") {
-        PathBuf::new()
-    } else {
-        safe_path::validate_relative_path(Path::new(path))
-            .with_context(|| format!("Unsafe {kind} file parent path"))?
-    };
+    let parent = safe_path::validate_optional_relative_components(path)
+        .with_context(|| format!("Unsafe {kind} file parent path"))?;
+    components.extend(parent);
 
-    let relative_path = safe_path::normalize_relative_path(&parent.join(name));
+    components.push(name.to_string());
 
     if zip_index < 0 {
         bail!("{kind} file has invalid negative zip_index {zip_index}");
@@ -338,8 +360,11 @@ fn build_file_to_extract<'a>(
         );
     }
 
+    let display_path = components.join("/");
+
     Ok(FileToExtract {
-        relative_path,
+        components,
+        display_path,
         dest_path: PathBuf::new(),
         chunk_ids,
         zip_index,
@@ -347,22 +372,12 @@ fn build_file_to_extract<'a>(
     })
 }
 
-/// The entry's path as stored in the snapshot, `/`-separated.
-fn stored_path(path: &str, name: &str) -> String {
-    if path.is_empty() {
-        name.to_string()
-    } else {
-        format!("{path}/{name}")
-    }
-}
-
 fn extract_file_snapshot(
     ctx: &AppContext,
     s_info: &SnapshotInfo,
     snapshot: &pb_calyxos::BackupSnapshot,
     snapshot_out_dir: &Path,
-    match_pattern: Option<&Regex>,
-    mp: &MultiProgress,
+    opts: &ExtractOptions<'_>,
 ) -> Result<(usize, Vec<String>)> {
     let repo_path = s_info.repo_path.clone();
     let file_key = ctx.derived_keys.file_stream_key;
@@ -376,34 +391,42 @@ fn extract_file_snapshot(
         .map(|f| {
             let file = build_file_to_extract(
                 "media",
+                &f.volume,
                 &f.name,
                 &f.path,
                 &f.chunk_ids,
                 f.zip_index,
                 f.last_modified,
             );
-            (stored_path(&f.path, &f.name), file)
+            (
+                safe_path::format_snapshot_file_path(&f.volume, &f.path, &f.name),
+                file,
+            )
         })
         .chain(snapshot.document_files.iter().map(|f| {
             let file = build_file_to_extract(
                 "document",
+                &f.volume,
                 &f.name,
                 &f.path,
                 &f.chunk_ids,
                 f.zip_index,
                 f.last_modified,
             );
-            (stored_path(&f.path, &f.name), file)
+            (
+                safe_path::format_snapshot_file_path(&f.volume, &f.path, &f.name),
+                file,
+            )
         }));
 
     let mut all_files = Vec::new();
     let mut errors = Vec::new();
     for (stored, file) in entries {
         let filter_path = match &file {
-            Ok(f) => f.relative_path.to_string_lossy().into_owned(),
-            Err(_) => stored.clone(),
+            Ok(f) => f.display_path.as_str(),
+            Err(_) => stored.as_str(),
         };
-        if match_pattern.is_some_and(|p| !p.is_match(&filter_path)) {
+        if opts.match_pattern.is_some_and(|p| !p.is_match(filter_path)) {
             continue;
         }
         match file {
@@ -412,7 +435,7 @@ fn extract_file_snapshot(
         }
     }
 
-    if all_files.is_empty() && errors.is_empty() && match_pattern.is_some() {
+    if all_files.is_empty() && errors.is_empty() && opts.match_pattern.is_some() {
         return Ok((0, Vec::new()));
     }
 
@@ -423,9 +446,47 @@ fn extract_file_snapshot(
 
     let file_count = all_files.len();
 
-    let pb = mp.add(ProgressBar::new(file_count as u64));
+    let pb = opts.mp.add(ProgressBar::new(file_count as u64));
     pb.set_style(style::bar_cyan());
     pb.set_prefix(format!("Snapshot {}", s_info.index));
+
+    // Reserve parent directories first so a file clashing with a folder or
+    // volume name is renamed instead of renaming the folder.
+    if !all_files.is_empty() {
+        let mut mapper = safe_path::PathMapper::with_fs(opts.fs_props());
+        for file in &all_files {
+            mapper.reserve_parent_dirs(&file.components);
+        }
+        all_files.retain_mut(|file| {
+            let (dest, renamed) =
+                match mapper.resolve_components(&file.components, snapshot_out_dir) {
+                    Ok(resolved) => resolved,
+                    Err(e) => {
+                        errors.push(format!(
+                            "{}: Failed to resolve output path: {e:#}",
+                            file.display_path
+                        ));
+                        pb.inc(1);
+                        return false;
+                    }
+                };
+            if renamed {
+                eprintln_above(
+                    opts.mp,
+                    &format!(
+                        "Warning: Renamed backup file for host compatibility: \
+                         original='{}' -> extracted='{}'",
+                        file.display_path,
+                        dest.strip_prefix(snapshot_out_dir)
+                            .unwrap_or(&dest)
+                            .display(),
+                    ),
+                );
+            }
+            file.dest_path = dest;
+            true
+        });
+    }
 
     // Separate regular files from those stored inside zip chunks.
     // Metadata validation above guarantees that any non-zero zip_index has
@@ -445,42 +506,6 @@ fn extract_file_snapshot(
         }
     }
 
-    // Resolve output-path collisions (sequential; PathMapper requires &mut self).
-    let mut mapper = safe_path::PathMapper::new();
-    let mut resolve = |file: &mut FileToExtract| {
-        let (dest, renamed) = match mapper.resolve_entry_path(&file.relative_path, snapshot_out_dir)
-        {
-            Ok(resolved) => resolved,
-            Err(e) => {
-                errors.push(format!(
-                    "{}: Failed to resolve output path: {e:#}",
-                    file.relative_path.display()
-                ));
-                pb.inc(1);
-                return false;
-            }
-        };
-        if renamed {
-            eprintln_above(
-                mp,
-                &format!(
-                    "Warning: Renamed backup file for host compatibility: \
-                     original='{}' -> extracted='{}'",
-                    file.relative_path.display(),
-                    dest.strip_prefix(snapshot_out_dir)
-                        .unwrap_or(&dest)
-                        .display(),
-                ),
-            );
-        }
-        file.dest_path = dest;
-        true
-    };
-    regular_files.retain_mut(&mut resolve);
-    for files in zipped_files_by_chunk.values_mut() {
-        files.retain_mut(&mut resolve);
-    }
-
     let errors = Mutex::new(errors);
     let succeeded = AtomicUsize::new(0);
 
@@ -493,12 +518,12 @@ fn extract_file_snapshot(
                     errors
                         .lock()
                         .unwrap()
-                        .push(format!("{}: {msg}", file.relative_path.display()));
+                        .push(format!("{}: {msg}", file.display_path));
                     pb.inc(1);
                     return;
                 }
             };
-            pb.set_message(file.relative_path.to_string_lossy().into_owned());
+            pb.set_message(file.display_path.clone());
 
             let chunk_ids: Vec<FileChunkId> = match file
                 .chunk_ids
@@ -508,11 +533,10 @@ fn extract_file_snapshot(
             {
                 Ok(ids) => ids,
                 Err(e) => {
-                    errors.lock().unwrap().push(format!(
-                        "{}: {:#}",
-                        file.relative_path.display(),
-                        e
-                    ));
+                    errors
+                        .lock()
+                        .unwrap()
+                        .push(format!("{}: {:#}", file.display_path, e));
                     pb.inc(1);
                     return;
                 }
@@ -531,11 +555,10 @@ fn extract_file_snapshot(
                     succeeded.fetch_add(1, Ordering::SeqCst);
                 }
                 Err(e) => {
-                    errors.lock().unwrap().push(format!(
-                        "{}: {:#}",
-                        file.relative_path.display(),
-                        e
-                    ));
+                    errors
+                        .lock()
+                        .unwrap()
+                        .push(format!("{}: {:#}", file.display_path, e));
                 }
             }
             pb.inc(1);
@@ -551,7 +574,7 @@ fn extract_file_snapshot(
                 for file in &files_in_zip {
                     errors.push(format!(
                         "{}: zip chunk {zip_chunk_hex}: {cause}",
-                        file.relative_path.display()
+                        file.display_path
                     ));
                     pb.inc(1);
                 }
@@ -574,7 +597,7 @@ fn extract_file_snapshot(
             };
 
             for file in files_in_zip {
-                pb.set_message(file.relative_path.to_string_lossy().into_owned());
+                pb.set_message(file.display_path.clone());
 
                 let entry_name = file.zip_index.to_string();
                 let mut zip_file = match archive.by_name(&entry_name) {
@@ -582,7 +605,7 @@ fn extract_file_snapshot(
                     Err(e) => {
                         errors.lock().unwrap().push(format!(
                             "{}: zip chunk {zip_chunk_hex}, entry {entry_name}: {e:#}",
-                            file.relative_path.display()
+                            file.display_path
                         ));
                         pb.inc(1);
                         continue;
@@ -602,11 +625,10 @@ fn extract_file_snapshot(
                         succeeded.fetch_add(1, Ordering::SeqCst);
                     }
                     Err(e) => {
-                        errors.lock().unwrap().push(format!(
-                            "{}: {:#}",
-                            file.relative_path.display(),
-                            e
-                        ));
+                        errors
+                            .lock()
+                            .unwrap()
+                            .push(format!("{}: {:#}", file.display_path, e));
                     }
                 }
                 pb.inc(1);

@@ -6,7 +6,6 @@ use crate::engine::types::{
 };
 use crate::util::path as safe_path;
 use anyhow::Result;
-use std::path::{Path, PathBuf};
 
 /// Helper to print details for an App backup snapshot.
 fn inspect_app_snapshot(app_snapshot: &AppSnapshot) {
@@ -30,26 +29,24 @@ fn inspect_app_snapshot(app_snapshot: &AppSnapshot) {
     }
 }
 
-fn join_normalized(parent: &str, name: &str) -> String {
-    let parent_path = if parent.is_empty() {
-        PathBuf::new()
-    } else {
-        safe_path::validate_relative_path(Path::new(parent))
-            .unwrap_or_else(|_| PathBuf::from(parent))
-    };
-    parent_path.join(name).to_string_lossy().into_owned()
-}
-
 /// Helper to print details for a File backup snapshot.
 fn inspect_file_snapshot(file_snapshot: &FileSnapshot) {
     let mut all_files: Vec<String> = Vec::new();
 
     for file in &file_snapshot.media_files {
-        all_files.push(join_normalized(&file.path, &file.name));
+        all_files.push(safe_path::format_snapshot_file_path(
+            &file.volume,
+            &file.path,
+            &file.name,
+        ));
     }
 
     for file in &file_snapshot.document_files {
-        all_files.push(join_normalized(&file.path, &file.name));
+        all_files.push(safe_path::format_snapshot_file_path(
+            &file.volume,
+            &file.path,
+            &file.name,
+        ));
     }
 
     if all_files.is_empty() {

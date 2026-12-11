@@ -12,7 +12,6 @@ use indicatif::{MultiProgress, ProgressBar};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
-use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -292,16 +291,6 @@ fn verify_app_snapshot(
     )
 }
 
-fn format_snapshot_file_path(path: &str, name: &str) -> String {
-    if path.is_empty() {
-        name.to_string()
-    } else {
-        let parent = safe_path::validate_relative_path(Path::new(path))
-            .unwrap_or_else(|_| PathBuf::from(path));
-        parent.join(name).to_string_lossy().into_owned()
-    }
-}
-
 fn verify_file_snapshot(
     ctx: &AppContext,
     s_info: &SnapshotInfo,
@@ -313,8 +302,8 @@ fn verify_file_snapshot(
     let file_key = ctx.derived_keys.file_stream_key;
     let chunk_id_key = ctx.derived_keys.chunk_id_key;
 
-    let item = |path: &str, name: &str, chunk_ids: &[String]| Item {
-        label: format_snapshot_file_path(path, name),
+    let item = |volume: &str, path: &str, name: &str, chunk_ids: &[String]| Item {
+        label: safe_path::format_snapshot_file_path(volume, path, name),
         chunks: chunk_ids
             .iter()
             .map(|hex| {
@@ -325,12 +314,12 @@ fn verify_file_snapshot(
     let items: Vec<Item<FileChunkId>> = snapshot
         .media_files
         .iter()
-        .map(|f| item(&f.path, &f.name, &f.chunk_ids))
+        .map(|f| item(&f.volume, &f.path, &f.name, &f.chunk_ids))
         .chain(
             snapshot
                 .document_files
                 .iter()
-                .map(|f| item(&f.path, &f.name, &f.chunk_ids)),
+                .map(|f| item(&f.volume, &f.path, &f.name, &f.chunk_ids)),
         )
         .collect();
 

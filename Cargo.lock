@@ -1603,6 +1603,7 @@ dependencies = [
  "tink-core",
  "tink-proto",
  "tink-streaming-aead",
+ "unicode-normalization",
  "walkdir",
  "zip",
  "zstd 0.13.5",
