@@ -37,20 +37,26 @@ pub fn cleanup_terminal() {
     println!();
 }
 
-/// Waits for the user to press any key before continuing.
-///
-/// This is best-effort UI behavior; terminal errors are ignored so the program
-/// does not panic after an otherwise successful operation.
-pub fn wait_for_key_press() {
+fn wait_for_key_press_with_message(message: &str) {
     let term = Term::stdout();
 
-    if term
-        .write_line("\n--- Operation complete. Press any key to continue ---")
-        .is_err()
-    {
+    if term.write_line(message).is_err() {
         return;
     }
 
     let _ = term.read_key();
     let _ = term.clear_last_lines(1);
+}
+
+/// Waits for the user to press any key before continuing.
+///
+/// This is best-effort UI behavior; terminal errors are ignored so the program
+/// does not panic after an otherwise successful operation.
+pub fn wait_for_key_press() {
+    wait_for_key_press_with_message("\n--- Operation complete. Press any key to continue ---");
+}
+
+/// Waits for the user to press any key before exiting after an interactive error.
+pub fn wait_for_exit_key() {
+    wait_for_key_press_with_message("\nPress any key to exit...");
 }

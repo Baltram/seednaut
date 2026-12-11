@@ -1,8 +1,17 @@
 use anyhow::{Context, Result, anyhow, bail};
 use bip39::{Language, Mnemonic};
 use inquire::{InquireError, Password, PasswordDisplayMode, validator::Validation};
-use std::io::{IsTerminal, Read, Write, stderr, stdin, stdout};
+use std::io::{IsTerminal, Read, Write, stderr, stdin};
 use thiserror::Error;
+
+/// Returned when the user cancels or interrupts an interactive mnemonic prompt.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptAbort {
+    #[error("Aborted.")]
+    Canceled,
+    #[error("Interrupted.")]
+    Interrupted,
+}
 
 /// Custom error for more user-friendly mnemonic validation messages.
 #[derive(Error, Debug)]
@@ -57,7 +66,11 @@ pub fn get_mnemonic() -> Result<Mnemonic> {
         // Clear any prompt residue so the mnemonic doesn't leak into terminal output.
         // Only needed on error/interrupt; inquire handles cleanup on success and cancel.
         let clear_prompt = || {
-            let _ = write!(stdout(), "\x1b[2K\x1b[1A\x1b[2K");
+            if stderr().is_terminal() {
+                let mut err = stderr();
+                let _ = write!(err, "\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\r");
+                let _ = err.flush();
+            }
         };
         match Password::new("Enter your 12-word Seedvault mnemonic phrase:")
             .with_display_mode(PasswordDisplayMode::Full)
@@ -69,10 +82,10 @@ pub fn get_mnemonic() -> Result<Mnemonic> {
             Ok(s) => s,
             Err(InquireError::OperationInterrupted) => {
                 clear_prompt();
-                std::process::exit(0);
+                return Err(PromptAbort::Interrupted.into());
             }
             Err(InquireError::OperationCanceled) => {
-                std::process::exit(0);
+                return Err(PromptAbort::Canceled.into());
             }
             Err(e) => {
                 clear_prompt();

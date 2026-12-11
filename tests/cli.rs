@@ -583,6 +583,37 @@ fn extract_reports_results_per_snapshot() {
         r.stdout.contains("Snapshot 2 (Test Phone) - no matches"),
         "{r:?}"
     );
+    assert!(
+        r.stderr
+            .contains("Warning: No packages or files matched the pattern."),
+        "{r:?}"
+    );
+    assert!(!r.stdout.contains("Extraction complete."), "{r:?}");
+
+    // Matching in at least one snapshot completes without the no-matches warning.
+    let out_partial = fx.out_dir("out-partial");
+    let r = run_cmd(
+        "extract",
+        &fx.root,
+        &[
+            "--match",
+            "IMG_0001",
+            "--out",
+            out_partial.to_str().unwrap(),
+        ],
+        MNEMONIC,
+    );
+    assert!(r.success(), "{r:?}");
+    assert!(
+        r.stdout.contains("Snapshot 1 (Test Phone) - no matches"),
+        "{r:?}"
+    );
+    assert!(r.stdout.contains("Extraction complete."), "{r:?}");
+    assert!(
+        !r.stderr
+            .contains("Warning: No packages or files matched the pattern."),
+        "{r:?}"
+    );
 }
 
 /// Adds a file snapshot (index 2) with one valid and two invalid entries.
@@ -1307,4 +1338,87 @@ fn verify_error_count_breaks_down_load_failures() {
         "{r:?}"
     );
     assert!(r.stdout.contains(HINT), "{r:?}");
+}
+
+#[test]
+fn extract_validates_out_and_match_before_mnemonic() {
+    let fx = Fixture::standard();
+    let blocker = fx.out_dir("not-a-dir");
+    fs::write(&blocker, b"x").unwrap();
+
+    for bad_out in [
+        blocker.clone(),
+        PathBuf::from(format!("{}/", blocker.display())),
+        blocker.join("nested"),
+    ] {
+        let r = run_cmd(
+            "extract",
+            &fx.root,
+            &["--out", bad_out.to_str().unwrap()],
+            "",
+        );
+        assert!(!r.success(), "{r:?}");
+        assert!(r.stderr.contains("not a directory"), "{r:?}");
+        assert!(!r.stderr.contains("No mnemonic"), "{r:?}");
+    }
+
+    #[cfg(unix)]
+    {
+        let dangling = fx.out_dir("dangling-link");
+        std::os::unix::fs::symlink(fx.out_dir("missing-target"), &dangling).unwrap();
+        for bad_out in [
+            dangling.clone(),
+            PathBuf::from(format!("{}/", dangling.display())),
+        ] {
+            let r = run_cmd(
+                "extract",
+                &fx.root,
+                &["--out", bad_out.to_str().unwrap()],
+                "",
+            );
+            assert!(!r.success(), "{r:?}");
+            assert!(r.stderr.contains("not a directory"), "{r:?}");
+            assert!(!r.stderr.contains("No mnemonic"), "{r:?}");
+        }
+    }
+
+    let unused_out = fx.out_dir("should-not-be-created");
+    let r = run_cmd(
+        "extract",
+        &fx.root,
+        &["--out", unused_out.to_str().unwrap(), "--match", "["],
+        "",
+    );
+    assert!(!r.success(), "{r:?}");
+    assert!(r.stderr.contains("Invalid regex pattern"), "{r:?}");
+    assert!(!r.stderr.contains("No mnemonic"), "{r:?}");
+    assert!(!unused_out.exists());
+
+    // Valid flags still leave --out uncreated if mnemonic reading fails.
+    let r = run_cmd(
+        "extract",
+        &fx.root,
+        &["--out", unused_out.to_str().unwrap(), "--match", "IMG"],
+        "",
+    );
+    assert!(!r.success(), "{r:?}");
+    assert!(r.stderr.contains("No mnemonic"), "{r:?}");
+    assert!(!unused_out.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_path_argument_does_not_panic() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let bad_path = OsStr::from_bytes(b"/nonexistent/seednaut-\xff");
+
+    let r = run(&[OsStr::new("list"), bad_path], "");
+    assert_eq!(r.code, Some(1), "{r:?}");
+    assert!(r.stderr.contains("does not exist"), "{r:?}");
+
+    let r = run(&[bad_path], "");
+    assert_eq!(r.code, Some(1), "{r:?}");
+    assert!(r.stderr.contains("interactive terminal"), "{r:?}");
 }

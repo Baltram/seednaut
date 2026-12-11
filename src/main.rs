@@ -2,8 +2,10 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 use inquire::{InquireError, validator::Validation};
 use regex::Regex;
+use std::ffi::OsString;
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 mod app;
 mod cli;
@@ -16,11 +18,12 @@ mod util;
 use crate::app::AppContext;
 use crate::app::init_context;
 use crate::cli::{Cli, Command, SnapshotSelector};
-use crate::commands::extract::extract_snapshots;
+use crate::commands::extract::{extract_snapshots, validate_extract_args};
 use crate::commands::inspect::inspect_snapshots;
 use crate::commands::list::list_snapshots;
 use crate::commands::verify::verify_snapshots;
 use crate::engine::types::RawSnapshot;
+use crate::ui::mnemonic::PromptAbort;
 use crate::ui::path::{get_backup_input_path, get_target_output_path};
 
 fn is_reserved_cli_word(arg: &str) -> bool {
@@ -66,7 +69,10 @@ fn run_command_mode(cli: Cli) -> Result<()> {
         Command::List(s) => s.path.clone(),
         Command::Inspect(s) => s.path.clone(),
         Command::Verify(s) => s.path.clone(),
-        Command::Extract(args) => args.selector.path.clone(),
+        Command::Extract(args) => {
+            validate_extract_args(args)?;
+            args.selector.path.clone()
+        }
     };
 
     let context = init_context(input_path)?;
@@ -95,9 +101,11 @@ fn run_interactive_mode(initial_path: Option<PathBuf>) -> Result<()> {
 
     let context = match init_context(input_path) {
         Ok(ctx) => ctx,
+        Err(e) if e.downcast_ref::<PromptAbort>().is_some() => return Ok(()),
         Err(e) => {
-            eprintln!("\nError during initialization: {}", e);
+            eprintln!("\nError during initialization: {e:#}");
             eprintln!("Please check your mnemonic and the input path.");
+            crate::ui::wait_for_exit_key();
             return Ok(());
         }
     };
@@ -294,9 +302,8 @@ fn prompt_for_snapshot_selection(
     }
 }
 
-/// The main entrypoint of the application.
-fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+fn run() -> Result<()> {
+    let args: Vec<OsString> = std::env::args_os().collect();
 
     // Enter interactive mode when:
     // 1. No arguments.
@@ -314,23 +321,19 @@ fn main() -> Result<()> {
     // 2. Single non-flag argument that is not a known command: treat it as the input path.
     if args.len() == 2 {
         let arg = &args[1];
-        if !arg.starts_with('-') && !is_reserved_cli_word(arg) {
+        let is_flag_or_command = arg.as_encoded_bytes().starts_with(b"-")
+            || arg.to_str().is_some_and(is_reserved_cli_word);
+        if !is_flag_or_command {
             if !interactive_tty_available() {
+                let prog = args[0].to_string_lossy();
+                let path = arg.to_string_lossy();
                 anyhow::bail!(
                     "A lone path argument starts interactive mode, which requires an interactive terminal.\n\
                      Use a subcommand instead, for example:\n\
-                       {} list {}\n\
-                       {} inspect {}\n\
-                       {} verify {}\n\
-                       {} extract {} --out <DIR>",
-                    args[0],
-                    arg,
-                    args[0],
-                    arg,
-                    args[0],
-                    arg,
-                    args[0],
-                    arg
+                       {prog} list {path}\n\
+                       {prog} inspect {path}\n\
+                       {prog} verify {path}\n\
+                       {prog} extract {path} --out <DIR>"
                 );
             }
             return run_interactive_mode(Some(PathBuf::from(arg)));
@@ -338,8 +341,26 @@ fn main() -> Result<()> {
     }
 
     // Standard CLI parsing
-    let cli = Cli::parse();
-    run_command_mode(cli)?;
+    let cli = Cli::parse_from(args);
+    run_command_mode(cli)
+}
 
-    Ok(())
+/// The main entrypoint of the application.
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            if let Some(abort) = e.downcast_ref::<PromptAbort>() {
+                return match abort {
+                    PromptAbort::Interrupted => ExitCode::from(130),
+                    PromptAbort::Canceled => {
+                        eprintln!("{abort}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            eprintln!("Error: {e:?}");
+            ExitCode::FAILURE
+        }
+    }
 }

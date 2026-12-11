@@ -27,17 +27,53 @@ fn mtime_from_ms(ms: i64) -> Option<filetime::FileTime> {
     (ms > 0).then(|| filetime::FileTime::from_unix_time(ms / 1000, (ms % 1000 * 1_000_000) as u32))
 }
 
+/// Validates `--out` and compiles `--match` without creating any directories.
+pub fn validate_extract_args(args: &ExtractArgs) -> Result<Option<Regex>> {
+    if args.out_dir.as_os_str().is_empty() {
+        bail!("Output path must not be empty");
+    }
+    let normalized: PathBuf = args.out_dir.components().collect();
+    for ancestor in normalized.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.is_dir()
+                    || (meta.is_symlink() && fs::metadata(ancestor).is_ok_and(|m| m.is_dir()))
+                {
+                    break;
+                }
+                bail!(
+                    "Output path exists but is not a directory: {}",
+                    ancestor.display()
+                );
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Invalid output path '{}'", args.out_dir.display()));
+            }
+        }
+    }
+    args.pattern_str
+        .as_deref()
+        .map(|s| Regex::new(s).context("Invalid regex pattern"))
+        .transpose()
+}
+
 /// Extracts data from selected snapshots into the output directory,
 /// optionally filtering by regex pattern and enabling export mode.
 pub fn extract_snapshots(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
     let snapshots_to_process = ctx.select_snapshots(&args.selector.snapshots)?;
-
-    if args.out_dir.exists() && !args.out_dir.is_dir() {
-        bail!(
-            "Output path exists but is not a directory: {}",
-            args.out_dir.display()
-        );
-    }
+    let match_pattern = validate_extract_args(args)?;
 
     fs::create_dir_all(&args.out_dir).with_context(|| {
         format!(
@@ -54,14 +90,8 @@ pub fn extract_snapshots(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
 
     let multi_progress = MultiProgress::new();
 
-    // Compile regex once before processing any snapshots.
-    let match_pattern = args
-        .pattern_str
-        .as_ref()
-        .map(|str| regex::Regex::new(str.trim()).context("Invalid regex pattern"))
-        .transpose()?;
-
     let mut all_errors: Vec<String> = Vec::new();
+    let mut total_succeeded = 0usize;
     let opts = ExtractOptions {
         out_dir: &args.out_dir,
         match_pattern: match_pattern.as_ref(),
@@ -129,6 +159,7 @@ pub fn extract_snapshots(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
         };
 
         let failed_count = snap_errors.len();
+        total_succeeded += succeeded;
         all_errors.extend(snap_errors);
 
         if succeeded == 0 && failed_count == 0 && match_pattern.is_some() {
@@ -160,7 +191,11 @@ pub fn extract_snapshots(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
         anyhow::bail!("Extraction completed with {} error(s)", all_errors.len());
     }
 
-    println!("\nExtraction complete.");
+    if total_succeeded == 0 && match_pattern.is_some() {
+        eprintln!("\nWarning: No packages or files matched the pattern.");
+    } else {
+        println!("\nExtraction complete.");
+    }
     Ok(())
 }
 
