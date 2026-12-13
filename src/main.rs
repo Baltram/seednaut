@@ -43,7 +43,7 @@ fn prompt_result<T>(result: std::result::Result<T, InquireError>) -> Result<Opti
         Err(InquireError::OperationCanceled) => Ok(None),
         Err(InquireError::OperationInterrupted) => {
             crate::ui::cleanup_terminal();
-            Ok(None)
+            Err(PromptAbort::Interrupted.into())
         }
         Err(e) => Err(e.into()),
     }
@@ -101,7 +101,12 @@ fn run_interactive_mode(initial_path: Option<PathBuf>) -> Result<()> {
 
     let context = match init_context(input_path) {
         Ok(ctx) => ctx,
-        Err(e) if e.downcast_ref::<PromptAbort>().is_some() => return Ok(()),
+        Err(e) if e.downcast_ref::<PromptAbort>() == Some(&PromptAbort::Canceled) => {
+            return Ok(());
+        }
+        Err(e) if e.downcast_ref::<PromptAbort>() == Some(&PromptAbort::Interrupted) => {
+            return Err(e);
+        }
         Err(e) => {
             eprintln!("\nError during initialization: {e:#}");
             eprintln!("Please check your mnemonic and the input path.");

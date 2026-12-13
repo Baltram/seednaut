@@ -11,12 +11,16 @@ use std::path::{self, PathBuf};
 /// Number of items to show in the autocomplete dropdown
 const AUTOCOMPLETE_PAGE_SIZE: usize = 7;
 
-/// Ensures a path string ends with the platform's path separator
+/// Ensures a path string ends with a path separator.
 fn ensure_trailing_separator(mut s: String) -> String {
-    if !s.ends_with(path::MAIN_SEPARATOR) {
+    if !s.chars().last().is_some_and(path::is_separator) {
         s.push(path::MAIN_SEPARATOR);
     }
     s
+}
+
+fn is_snapshot_file(name: &str) -> bool {
+    name.ends_with(".snapshot") || name.ends_with(".SeedSnap")
 }
 
 /// Cleans user input to handle Drag & Drop behavior (stripping quotes)
@@ -61,12 +65,14 @@ fn expand_home(input: &str, user_dirs: Option<&UserDirs>) -> PathBuf {
 #[derive(Clone)]
 struct FileSystemCompleter {
     user_dirs: Option<UserDirs>,
+    include_snapshot_files: bool,
 }
 
 impl FileSystemCompleter {
-    fn new() -> Self {
+    fn new(include_snapshot_files: bool) -> Self {
         Self {
             user_dirs: UserDirs::new(),
+            include_snapshot_files,
         }
     }
 
@@ -75,7 +81,7 @@ impl FileSystemCompleter {
     fn get_search_context(&self, clean_input: &str) -> (PathBuf, String) {
         let expanded_path = expand_home(clean_input, self.user_dirs.as_ref());
 
-        if clean_input.ends_with(path::MAIN_SEPARATOR) || clean_input.is_empty() {
+        if clean_input.is_empty() || clean_input.chars().last().is_some_and(path::is_separator) {
             if clean_input.is_empty() {
                 (PathBuf::from("."), String::new())
             } else {
@@ -135,22 +141,28 @@ impl Autocomplete for FileSystemCompleter {
         if let Ok(entries) = fs::read_dir(base_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
+                let is_dir = path.is_dir();
+                let name = entry.file_name().to_string_lossy().to_string();
 
-                if !path.is_dir() {
+                let is_candidate = is_dir
+                    || (self.include_snapshot_files && is_snapshot_file(&name) && path.is_file());
+                if !is_candidate {
                     continue;
                 }
 
-                let name = entry.file_name().to_string_lossy().to_string();
-
                 if name.to_lowercase().starts_with(&prefix.to_lowercase()) {
                     let suggestion =
-                        if clean.contains(path::MAIN_SEPARATOR) || clean.starts_with("~") {
+                        if clean.chars().any(path::is_separator) || clean.starts_with('~') {
                             path.to_string_lossy().to_string()
                         } else {
                             name
                         };
 
-                    suggestions.push(ensure_trailing_separator(suggestion));
+                    suggestions.push(if is_dir {
+                        ensure_trailing_separator(suggestion)
+                    } else {
+                        suggestion
+                    });
                 }
             }
         }
@@ -184,6 +196,7 @@ fn prompt_path(
     help_msg: &str,
     must_exist: bool,
     must_be_dir_if_exists: bool,
+    include_snapshot_files: bool,
 ) -> Result<PathBuf, inquire::InquireError> {
     let user_dirs = UserDirs::new();
 
@@ -199,8 +212,10 @@ fn prompt_path(
             return Ok(Validation::Invalid("This path does not exist.".into()));
         }
 
-        if must_be_dir_if_exists && path.exists() && !path.is_dir() {
-            return Ok(Validation::Invalid("This path is not a folder.".into()));
+        if must_be_dir_if_exists
+            && let Err(e) = crate::commands::extract::validate_output_dir(&path)
+        {
+            return Ok(Validation::Invalid(e.to_string().into()));
         }
 
         if !must_exist
@@ -216,7 +231,7 @@ fn prompt_path(
         Ok(Validation::Valid)
     };
 
-    let completer = FileSystemCompleter::new();
+    let completer = FileSystemCompleter::new(include_snapshot_files);
 
     let option_style = StyleSheet::new().with_fg(Color::DarkCyan);
     let selected_option_style = StyleSheet::new().with_fg(Color::LightCyan);
@@ -244,10 +259,11 @@ pub fn get_backup_input_path() -> Result<PathBuf, inquire::InquireError> {
         "↑↓ and <tab> to select suggestion",
         true,
         false,
+        true,
     )
 }
 
-/// Helper for getting extraction trget
+/// Helper for getting extraction target
 /// Allows non-existent directories (as long as parent exists) so we can create them.
 pub fn get_target_output_path() -> Result<PathBuf, inquire::InquireError> {
     prompt_path(
@@ -255,6 +271,7 @@ pub fn get_target_output_path() -> Result<PathBuf, inquire::InquireError> {
         "↑↓ and <tab> to select suggestion",
         false,
         true,
+        false,
     )
 }
 
@@ -272,6 +289,7 @@ mod tests {
             ensure_trailing_separator(format!("foo{}", path::MAIN_SEPARATOR)),
             format!("foo{}", path::MAIN_SEPARATOR)
         );
+        assert_eq!(ensure_trailing_separator("foo/".to_string()), "foo/");
     }
 
     #[test]
@@ -299,5 +317,43 @@ mod tests {
     fn test_expand_home_does_not_expand_tilde_username() {
         let result = expand_home("~otheruser", None);
         assert!(result.as_path() == std::path::Path::new("~otheruser"));
+    }
+
+    #[test]
+    fn test_completer_snapshot_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("subdir")).unwrap();
+        fs::write(dir.path().join("abc.snapshot"), b"").unwrap();
+        fs::write(dir.path().join("123.SeedSnap"), b"").unwrap();
+        fs::write(dir.path().join("other.txt"), b"").unwrap();
+
+        let input = ensure_trailing_separator(dir.path().to_string_lossy().into_owned());
+        let with_snaps = FileSystemCompleter::new(true)
+            .get_suggestions(&input)
+            .unwrap();
+        assert_eq!(
+            with_snaps,
+            vec![
+                dir.path()
+                    .join("123.SeedSnap")
+                    .to_string_lossy()
+                    .to_string(),
+                dir.path()
+                    .join("abc.snapshot")
+                    .to_string_lossy()
+                    .to_string(),
+                ensure_trailing_separator(dir.path().join("subdir").to_string_lossy().into_owned()),
+            ]
+        );
+
+        let dirs_only = FileSystemCompleter::new(false)
+            .get_suggestions(&input)
+            .unwrap();
+        assert_eq!(
+            dirs_only,
+            vec![ensure_trailing_separator(
+                dir.path().join("subdir").to_string_lossy().into_owned()
+            )]
+        );
     }
 }

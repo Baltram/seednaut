@@ -30,7 +30,7 @@ pub fn list_snapshots(ctx: &AppContext, selector: &SnapshotSelector) -> Result<(
 
     let tree_root = &ctx.input_path;
     let root_display = tree_root.display().to_string();
-    let root_display = root_display.trim_end_matches(path::MAIN_SEPARATOR);
+    let root_display = root_display.trim_end_matches(path::is_separator);
     println!("{}{}", root_display, path::MAIN_SEPARATOR);
 
     // Group snapshots by repository directory for tree rendering.

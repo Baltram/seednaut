@@ -4,7 +4,7 @@ pub mod style;
 
 use console::Term;
 use indicatif::MultiProgress;
-use std::io::{Write, stdout};
+use std::io::{IsTerminal, Write, stderr};
 use std::time::Duration;
 
 /// Prints a line to stdout above the progress bars. Unlike
@@ -30,11 +30,12 @@ pub fn format_elapsed(elapsed: Duration) -> String {
 /// This prevents inquire prompt artifacts (autocomplete suggestions, help text)
 /// from leaking into the next shell prompt after Ctrl+C interrupts a prompt.
 pub fn cleanup_terminal() {
-    // \x1b[0J clears from cursor to end of screen (same as crossterm's Clear(ClearType::FromCursorDown))
-    let mut out = stdout();
-    let _ = write!(out, "\x1b[0J");
-    let _ = out.flush();
-    println!();
+    if stderr().is_terminal() {
+        // \x1b[0J clears from cursor to end of screen (same as crossterm's Clear(ClearType::FromCursorDown))
+        let mut err = stderr();
+        let _ = writeln!(err, "\x1b[0J");
+        let _ = err.flush();
+    }
 }
 
 fn wait_for_key_press_with_message(message: &str) {
@@ -45,7 +46,8 @@ fn wait_for_key_press_with_message(message: &str) {
     }
 
     let _ = term.read_key();
-    let _ = term.clear_last_lines(1);
+    let lines = message.matches('\n').count() + 1;
+    let _ = term.clear_last_lines(lines);
 }
 
 /// Waits for the user to press any key before continuing.

@@ -30,12 +30,13 @@ fn mtime_from_ms(ms: i64) -> Option<filetime::FileTime> {
     output::safe_filetime((ms / 1000) as u64, (ms % 1000 * 1_000_000) as u32)
 }
 
-/// Validates `--out` and compiles `--match` without creating any directories.
-pub fn validate_extract_args(args: &ExtractArgs) -> Result<Option<Regex>> {
-    if args.out_dir.as_os_str().is_empty() {
+/// Validates that `out_dir` is non-empty and that no existing ancestor
+/// (including `out_dir` itself) is a non-directory or dangling symlink.
+pub fn validate_output_dir(out_dir: &Path) -> Result<()> {
+    if out_dir.as_os_str().is_empty() {
         bail!("Output path must not be empty");
     }
-    let normalized: PathBuf = args.out_dir.components().collect();
+    let normalized: PathBuf = out_dir.components().collect();
     for ancestor in normalized.ancestors() {
         if ancestor.as_os_str().is_empty() {
             break;
@@ -62,10 +63,16 @@ pub fn validate_extract_args(args: &ExtractArgs) -> Result<Option<Regex>> {
             }
             Err(e) => {
                 return Err(e)
-                    .with_context(|| format!("Invalid output path '{}'", args.out_dir.display()));
+                    .with_context(|| format!("Invalid output path '{}'", out_dir.display()));
             }
         }
     }
+    Ok(())
+}
+
+/// Validates `--out` and compiles `--match` without creating any directories.
+pub fn validate_extract_args(args: &ExtractArgs) -> Result<Option<Regex>> {
+    validate_output_dir(&args.out_dir)?;
     args.pattern_str
         .as_deref()
         .map(|s| Regex::new(s).context("Invalid regex pattern"))

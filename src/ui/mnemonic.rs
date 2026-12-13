@@ -4,7 +4,7 @@ use inquire::{InquireError, Password, PasswordDisplayMode, validator::Validation
 use std::io::{IsTerminal, Read, Write, stderr, stdin};
 use thiserror::Error;
 
-/// Returned when the user cancels or interrupts an interactive mnemonic prompt.
+/// Returned when the user cancels or interrupts an interactive prompt.
 #[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptAbort {
     #[error("Aborted.")]
