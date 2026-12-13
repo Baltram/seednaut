@@ -4,7 +4,6 @@ pub mod style;
 
 use console::Term;
 use indicatif::MultiProgress;
-use std::io::{IsTerminal, Write, stderr};
 use std::time::Duration;
 
 /// Prints a line to stdout above the progress bars. Unlike
@@ -23,19 +22,6 @@ pub fn eprintln_above(mp: &MultiProgress, line: &str) {
 pub fn format_elapsed(elapsed: Duration) -> String {
     let secs = elapsed.as_secs();
     format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
-}
-
-/// Clears terminal content from the cursor position down and prints a newline.
-///
-/// This prevents inquire prompt artifacts (autocomplete suggestions, help text)
-/// from leaking into the next shell prompt after Ctrl+C interrupts a prompt.
-pub fn cleanup_terminal() {
-    if stderr().is_terminal() {
-        // \x1b[0J clears from cursor to end of screen (same as crossterm's Clear(ClearType::FromCursorDown))
-        let mut err = stderr();
-        let _ = writeln!(err, "\x1b[0J");
-        let _ = err.flush();
-    }
 }
 
 fn wait_for_key_press_with_message(message: &str) {

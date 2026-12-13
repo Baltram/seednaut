@@ -3,43 +3,48 @@ use crate::cli::SnapshotSelector;
 use crate::engine::types::{RawSnapshot, SnapshotInfo};
 use anyhow::Result;
 use std::collections::BTreeMap;
+use std::io::{self, BufWriter, Write};
 use std::path::{self, PathBuf};
 
-/// Lists the given snapshots, showing their timestamp, type, name, and location.
-pub fn list_snapshots(ctx: &AppContext, selector: &SnapshotSelector) -> Result<()> {
-    let snapshots_to_show: Vec<&SnapshotInfo> = ctx.select_snapshots(&selector.snapshots)?;
-
-    for s in &snapshots_to_show {
+fn write_list_output(
+    input_path: &std::path::Path,
+    snapshots_to_show: &[&SnapshotInfo],
+    out: &mut impl Write,
+) -> io::Result<()> {
+    for s in snapshots_to_show {
         let ts_str = crate::util::date::format_display(s.timestamp);
         let type_str = match s.raw_snapshot {
             RawSnapshot::App(_) => "App Backup",
             RawSnapshot::File(_) => "File Backup",
         };
-        println!("{}) {} - {}: \"{}\"", s.index, ts_str, type_str, s.name);
+        writeln!(
+            out,
+            "{}) {} - {}: \"{}\"",
+            s.index, ts_str, type_str, s.name
+        )?;
     }
-    println!();
+    writeln!(out)?;
 
     // Print a tree view of snapshot file locations.
 
-    if !ctx.input_path.is_dir() {
-        for s in &snapshots_to_show {
-            println!("{} -> {}", s.snapshot_path.display(), s.index);
+    if !input_path.is_dir() {
+        for s in snapshots_to_show {
+            writeln!(out, "{} -> {}", s.snapshot_path.display(), s.index)?;
         }
-        return Ok(());
+        return out.flush();
     }
 
-    let tree_root = &ctx.input_path;
-    let root_display = tree_root.display().to_string();
+    let root_display = input_path.display().to_string();
     let root_display = root_display.trim_end_matches(path::is_separator);
-    println!("{}{}", root_display, path::MAIN_SEPARATOR);
+    writeln!(out, "{}{}", root_display, path::MAIN_SEPARATOR)?;
 
     // Group snapshots by repository directory for tree rendering.
     let mut groups: BTreeMap<PathBuf, Vec<(String, u32)>> = BTreeMap::new();
-    for s in &snapshots_to_show {
+    for s in snapshots_to_show {
         // The `repo_path` is the directory like ".../a1b2...c3d4" or ".../a1b2...c3d4.sv"
         let repo_path = s.snapshot_path.parent().unwrap_or(&s.snapshot_path);
         let repo_dir = repo_path
-            .strip_prefix(tree_root)
+            .strip_prefix(input_path)
             .unwrap_or(repo_path)
             .to_path_buf();
         let snapshot_name = s
@@ -69,7 +74,7 @@ pub fn list_snapshots(ctx: &AppContext, selector: &SnapshotSelector) -> Result<(
                 } else {
                     "├── "
                 };
-                println!("{}{} -> {}", file_prefix, name, index);
+                writeln!(out, "{}{} -> {}", file_prefix, name, index)?;
             }
         } else {
             // Display the parent directory and its children
@@ -80,12 +85,13 @@ pub fn list_snapshots(ctx: &AppContext, selector: &SnapshotSelector) -> Result<(
             };
             let child_indent = if is_last_parent { "    " } else { "│   " };
 
-            println!(
+            writeln!(
+                out,
                 "{}{}{}",
                 parent_prefix,
                 parent.display(),
                 path::MAIN_SEPARATOR
-            );
+            )?;
 
             let mut file_iter = files.iter().peekable();
             while let Some((name, index)) = file_iter.next() {
@@ -95,10 +101,22 @@ pub fn list_snapshots(ctx: &AppContext, selector: &SnapshotSelector) -> Result<(
                 } else {
                     "├── "
                 };
-                println!("{}{}{} -> {}", child_indent, file_prefix, name, index);
+                writeln!(out, "{}{}{} -> {}", child_indent, file_prefix, name, index)?;
             }
         }
     }
 
-    Ok(())
+    out.flush()
+}
+
+/// Lists the given snapshots, showing their timestamp, type, name, and location.
+pub fn list_snapshots(ctx: &AppContext, selector: &SnapshotSelector) -> Result<()> {
+    let snapshots_to_show: Vec<&SnapshotInfo> = ctx.select_snapshots(&selector.snapshots)?;
+
+    let mut out = BufWriter::new(io::stdout().lock());
+    match write_list_output(&ctx.input_path, &snapshots_to_show, &mut out) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }

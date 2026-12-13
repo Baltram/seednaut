@@ -63,12 +63,49 @@ pub fn get_mnemonic() -> Result<Mnemonic> {
         }
         buffer
     } else {
-        // Clear any prompt residue so the mnemonic doesn't leak into terminal output.
-        // Only needed on error/interrupt; inquire handles cleanup on success and cancel.
+        if !stderr().is_terminal() {
+            bail!(
+                "Cannot prompt for mnemonic because stderr is not a terminal; \
+                 pipe the mnemonic via stdin instead."
+            );
+        }
+
+        // Reserve enough rows so line wrapping or a validation error will not
+        // scroll the screen while typing, then save the cursor position. On
+        // Ctrl+C or an unexpected prompt error we restore and clear from there
+        // so plaintext mnemonic words never remain on screen.
+        let term = console::Term::stderr();
+        #[cfg(unix)]
+        let ansi_supported =
+            std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"));
+        #[cfg(not(unix))]
+        let ansi_supported = term.features().colors_supported();
+        if ansi_supported {
+            let (raw_rows, raw_cols) = term.size();
+            let rows = if raw_rows == 0 {
+                24
+            } else {
+                usize::from(raw_rows)
+            };
+            let cols = if raw_cols == 0 {
+                80
+            } else {
+                usize::from(raw_cols)
+            };
+            let reserve =
+                (52_usize.div_ceil(cols) + 220_usize.div_ceil(cols) + 50_usize.div_ceil(cols) + 1)
+                    .min(rows.saturating_sub(1));
+            let mut err = stderr();
+            if reserve > 0 {
+                let _ = write!(err, "{}\x1b[{reserve}A", "\n".repeat(reserve));
+            }
+            let _ = write!(err, "\r\x1b7");
+            let _ = err.flush();
+        }
         let clear_prompt = || {
-            if stderr().is_terminal() {
+            if ansi_supported {
                 let mut err = stderr();
-                let _ = write!(err, "\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\r");
+                let _ = write!(err, "\x1b8\x1b[0J");
                 let _ = err.flush();
             }
         };

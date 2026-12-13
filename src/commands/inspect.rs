@@ -6,12 +6,12 @@ use crate::engine::types::{
 };
 use crate::util::path as safe_path;
 use anyhow::Result;
+use std::io::{self, BufWriter, Write};
 
 /// Helper to print details for an App backup snapshot.
-fn inspect_app_snapshot(app_snapshot: &AppSnapshot) {
+fn inspect_app_snapshot(app_snapshot: &AppSnapshot, out: &mut impl Write) -> io::Result<()> {
     if app_snapshot.apps.is_empty() {
-        println!("  This snapshot contains no app backups.");
-        return;
+        return writeln!(out, "  This snapshot contains no app backups.");
     }
 
     // Deterministic output regardless of HashMap iteration order.
@@ -25,12 +25,13 @@ fn inspect_app_snapshot(app_snapshot: &AppSnapshot) {
             _ => "(Unknown)",
         };
         let apk_str = if app_info.apk.is_some() { "[APK]" } else { "" };
-        println!("  - {} {} {}", pkg_name, type_str, apk_str);
+        writeln!(out, "  - {} {} {}", pkg_name, type_str, apk_str)?;
     }
+    Ok(())
 }
 
 /// Helper to print details for a File backup snapshot.
-fn inspect_file_snapshot(file_snapshot: &FileSnapshot) {
+fn inspect_file_snapshot(file_snapshot: &FileSnapshot, out: &mut impl Write) -> io::Result<()> {
     let mut all_files: Vec<String> = Vec::new();
 
     for file in &file_snapshot.media_files {
@@ -50,38 +51,47 @@ fn inspect_file_snapshot(file_snapshot: &FileSnapshot) {
     }
 
     if all_files.is_empty() {
-        println!("  This snapshot contains no file backups.");
-        return;
+        return writeln!(out, "  This snapshot contains no file backups.");
     }
 
     // Deterministic output.
     all_files.sort_by_key(|a| a.to_lowercase());
 
     for path_str in all_files {
-        println!("  - {}", path_str);
+        writeln!(out, "  - {}", path_str)?;
     }
+    Ok(())
+}
+
+fn write_inspect_output(snapshots: &[&SnapshotInfo], out: &mut impl Write) -> io::Result<()> {
+    for (i, s) in snapshots.iter().enumerate() {
+        if i > 0 {
+            writeln!(out)?;
+        }
+        writeln!(
+            out,
+            "--- Snapshot {} Contents: \"{}\" ({}) ---",
+            s.index,
+            s.name,
+            crate::util::date::format_display(s.timestamp)
+        )?;
+
+        match &s.raw_snapshot {
+            RawSnapshot::App(app_snapshot) => inspect_app_snapshot(app_snapshot, out)?,
+            RawSnapshot::File(file_snapshot) => inspect_file_snapshot(file_snapshot, out)?,
+        }
+    }
+    out.flush()
 }
 
 /// Inspects the given snapshots, listing their contained apps or files.
 pub fn inspect_snapshots(ctx: &AppContext, selector: &SnapshotSelector) -> Result<()> {
     let snapshots_to_inspect: Vec<&SnapshotInfo> = ctx.select_snapshots(&selector.snapshots)?;
+    let mut out = BufWriter::new(io::stdout().lock());
 
-    for (i, s) in snapshots_to_inspect.iter().enumerate() {
-        if i > 0 {
-            println!();
-        }
-        println!(
-            "--- Snapshot {} Contents: \"{}\" ({}) ---",
-            s.index,
-            s.name,
-            crate::util::date::format_display(s.timestamp)
-        );
-
-        match &s.raw_snapshot {
-            RawSnapshot::App(app_snapshot) => inspect_app_snapshot(app_snapshot),
-            RawSnapshot::File(file_snapshot) => inspect_file_snapshot(file_snapshot),
-        }
+    match write_inspect_output(&snapshots_to_inspect, &mut out) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
     }
-
-    Ok(())
 }

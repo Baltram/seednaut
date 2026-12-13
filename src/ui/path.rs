@@ -52,6 +52,7 @@ fn expand_home(input: &str, user_dirs: Option<&UserDirs>) -> PathBuf {
     if let Some(rest) = input.strip_prefix("~/") {
         return home.join(rest);
     }
+    #[cfg(windows)]
     if let Some(rest) = input.strip_prefix("~\\") {
         return home.join(rest);
     }
@@ -79,32 +80,24 @@ impl FileSystemCompleter {
     /// Determines the search directory and filename prefix based on user input.
     /// Returns (base_directory, filename_prefix) for filtering suggestions.
     fn get_search_context(&self, clean_input: &str) -> (PathBuf, String) {
-        let expanded_path = expand_home(clean_input, self.user_dirs.as_ref());
-
-        if clean_input.is_empty() || clean_input.chars().last().is_some_and(path::is_separator) {
-            if clean_input.is_empty() {
-                (PathBuf::from("."), String::new())
-            } else {
-                (expanded_path, String::new())
-            }
+        if clean_input.is_empty() {
+            return (PathBuf::from("."), String::new());
+        }
+        if clean_input.chars().last().is_some_and(path::is_separator) {
+            return (
+                expand_home(clean_input, self.user_dirs.as_ref()),
+                String::new(),
+            );
+        }
+        if let Some(idx) = clean_input.rfind(path::is_separator) {
+            let dir_part = &clean_input[..=idx];
+            let prefix = &clean_input[idx + 1..];
+            (
+                expand_home(dir_part, self.user_dirs.as_ref()),
+                prefix.to_string(),
+            )
         } else {
-            let parent = expanded_path
-                .parent()
-                .map(|p| {
-                    if p.as_os_str().is_empty() {
-                        PathBuf::from(".")
-                    } else {
-                        p.to_path_buf()
-                    }
-                })
-                .unwrap_or_else(|| PathBuf::from("."));
-
-            let file_stem = expanded_path
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_default();
-
-            (parent, file_stem)
+            (PathBuf::from("."), clean_input.to_string())
         }
     }
 }
@@ -135,8 +128,21 @@ impl Autocomplete for FileSystemCompleter {
             return Ok(suggestions);
         }
 
+        if clean == "~" {
+            if let Some(dirs) = &self.user_dirs {
+                return Ok(vec![ensure_trailing_separator(
+                    dirs.home_dir().display().to_string(),
+                )]);
+            }
+            return Ok(Vec::new());
+        }
+
         let (base_dir, prefix) = self.get_search_context(&clean);
         let mut suggestions = Vec::new();
+
+        if prefix == ".." && expand_home(&clean, self.user_dirs.as_ref()).is_dir() {
+            suggestions.push(ensure_trailing_separator(clean.clone()));
+        }
 
         if let Ok(entries) = fs::read_dir(base_dir) {
             for entry in entries.flatten() {
@@ -354,6 +360,37 @@ mod tests {
             vec![ensure_trailing_separator(
                 dir.path().join("subdir").to_string_lossy().into_owned()
             )]
+        );
+    }
+
+    #[test]
+    fn test_completer_dot_and_dotdot() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("child")).unwrap();
+        fs::create_dir(dir.path().join(".SeedVaultAndroidBackup")).unwrap();
+
+        let mut completer = FileSystemCompleter::new(true);
+        let dot_input = format!(
+            "{}.",
+            ensure_trailing_separator(dir.path().to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            completer.get_suggestions(&dot_input).unwrap(),
+            vec![ensure_trailing_separator(
+                dir.path()
+                    .join(".SeedVaultAndroidBackup")
+                    .to_string_lossy()
+                    .into_owned()
+            )]
+        );
+
+        let dotdot_input = format!(
+            "{}..",
+            ensure_trailing_separator(dir.path().to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            completer.get_suggestions(&dotdot_input).unwrap(),
+            vec![ensure_trailing_separator(dotdot_input)]
         );
     }
 }

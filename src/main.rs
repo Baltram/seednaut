@@ -3,7 +3,7 @@ use clap::{CommandFactory, Parser};
 use inquire::{InquireError, validator::Validation};
 use regex::Regex;
 use std::ffi::OsString;
-use std::io::{IsTerminal, stdin, stdout};
+use std::io::{IsTerminal, stderr, stdin, stdout};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -34,17 +34,14 @@ fn is_reserved_cli_word(arg: &str) -> bool {
 }
 
 fn interactive_tty_available() -> bool {
-    stdin().is_terminal() && stdout().is_terminal()
+    stdin().is_terminal() && stdout().is_terminal() && stderr().is_terminal()
 }
 
 fn prompt_result<T>(result: std::result::Result<T, InquireError>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(InquireError::OperationCanceled) => Ok(None),
-        Err(InquireError::OperationInterrupted) => {
-            crate::ui::cleanup_terminal();
-            Err(PromptAbort::Interrupted.into())
-        }
+        Err(InquireError::OperationInterrupted) => Err(PromptAbort::Interrupted.into()),
         Err(e) => Err(e.into()),
     }
 }
