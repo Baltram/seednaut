@@ -22,9 +22,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use zip::ZipArchive;
 
-/// Converts a millisecond timestamp to a modification time, if one is set.
+/// Converts a millisecond timestamp to a modification time, if valid on this platform.
 fn mtime_from_ms(ms: i64) -> Option<filetime::FileTime> {
-    (ms > 0).then(|| filetime::FileTime::from_unix_time(ms / 1000, (ms % 1000 * 1_000_000) as u32))
+    if ms <= 0 {
+        return None;
+    }
+    output::safe_filetime((ms / 1000) as u64, (ms % 1000 * 1_000_000) as u32)
 }
 
 /// Validates `--out` and compiles `--match` without creating any directories.
@@ -293,7 +296,7 @@ fn extract_app_snapshot(
                                     pkg_dir.join(format!("{}.db", pkg_name_norm.to_string_lossy()));
                                 let mut file = OutputFile::create(&db_path)?;
                                 reassembler::reassemble_data(chunk_ids, fetcher, &mut file)?;
-                                file.commit(None)?;
+                                file.commit()?;
                             }
                         }
                         Ok(pb_seedvault::snapshot::BackupType::Full) => {
@@ -313,7 +316,7 @@ fn extract_app_snapshot(
                                 let tar_path = pkg_dir.join("data.tar");
                                 let mut file = OutputFile::create(&tar_path)?;
                                 reassembler::reassemble_data(chunk_ids, fetcher, &mut file)?;
-                                file.commit(None)?;
+                                file.commit()?;
                             }
                         }
                         _ => bail!("Unknown backup type for package {}", pkg_name),
@@ -582,7 +585,9 @@ fn extract_file_snapshot(
             let result = (|| -> Result<()> {
                 let mut out_file = OutputFile::create(out_path)?;
                 reassembler::reassemble_data(chunk_ids, fetcher, &mut out_file)?;
-                out_file.commit(mtime_from_ms(file.last_modified))
+                out_file.commit_with_mtime(mtime_from_ms(file.last_modified), &|w| {
+                    eprintln_above(opts.mp, w)
+                })
             })();
 
             match result {
@@ -652,7 +657,9 @@ fn extract_file_snapshot(
                 let result = (|| -> Result<()> {
                     let mut out_file = OutputFile::create(out_path)?;
                     std::io::copy(&mut zip_file, &mut out_file)?;
-                    out_file.commit(mtime_from_ms(file.last_modified))
+                    out_file.commit_with_mtime(mtime_from_ms(file.last_modified), &|w| {
+                        eprintln_above(opts.mp, w)
+                    })
                 })();
 
                 match result {

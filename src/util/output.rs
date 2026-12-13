@@ -3,7 +3,19 @@ use filetime::FileTime;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use tempfile::NamedTempFile;
+
+/// Builds a [`FileTime`] if `(secs, nanos)` is a positive Unix timestamp that
+/// fits in `i64` and the host platform's [`SystemTime`] range.
+pub fn safe_filetime(secs: u64, nanos: u32) -> Option<FileTime> {
+    if secs == 0 && nanos == 0 {
+        return None;
+    }
+    let secs_i64 = i64::try_from(secs).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos))?;
+    Some(FileTime::from_unix_time(secs_i64, nanos))
+}
 
 /// An output file that only appears under its final name once complete.
 ///
@@ -51,13 +63,22 @@ impl OutputFile {
         })
     }
 
-    /// Sets the modification time, then moves the file to its final name,
-    /// replacing an existing file or folder there.
-    pub fn commit(self, mtime: Option<FileTime>) -> Result<()> {
+    /// Moves the file to its final name, replacing an existing file or folder there.
+    pub fn commit(self) -> Result<()> {
+        self.commit_with_mtime(None, &|_| {})
+    }
+
+    /// Sets the modification time (best-effort; warns via `warn` on failure),
+    /// then moves the file to its final name, replacing an existing file or folder.
+    pub fn commit_with_mtime(self, mtime: Option<FileTime>, warn: &dyn Fn(&str)) -> Result<()> {
         let path = &self.path;
-        if let Some(mtime) = mtime {
-            filetime::set_file_handle_times(self.tmp.as_file(), None, Some(mtime))
-                .with_context(|| format!("Failed to set mtime on '{}'", path.display()))?;
+        if let Some(mtime) = mtime
+            && let Err(e) = filetime::set_file_handle_times(self.tmp.as_file(), None, Some(mtime))
+        {
+            warn(&format!(
+                "Warning: Failed to set mtime on '{}': {e}",
+                path.display()
+            ));
         }
         if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
             fs::remove_dir_all(path).with_context(|| {
@@ -90,7 +111,7 @@ pub fn write(path: &Path, contents: &[u8]) -> Result<()> {
     let mut file = OutputFile::create(path)?;
     file.write_all(contents)
         .with_context(|| format!("Failed to write '{}'", path.display()))?;
-    file.commit(None)
+    file.commit()
 }
 
 #[cfg(test)]
@@ -115,7 +136,7 @@ mod tests {
         file.write_all(b"new").unwrap();
         assert!(!path.exists());
 
-        file.commit(Some(FileTime::from_unix_time(1_620_000_000, 0)))
+        file.commit_with_mtime(Some(FileTime::from_unix_time(1_620_000_000, 0)), &|_| {})
             .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
         let meta = fs::metadata(&path).unwrap();
@@ -163,9 +184,19 @@ mod tests {
         let path = tmp.path().join("private");
 
         let file = OutputFile::create_with_mode(&path, 0o600).unwrap();
-        file.commit(None).unwrap();
+        file.commit().unwrap();
 
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn safe_filetime_rejects_zero_and_out_of_range() {
+        assert_eq!(safe_filetime(0, 0), None);
+        assert_eq!(safe_filetime(i64::MIN as u64, 0), None);
+        assert_eq!(safe_filetime(u64::MAX, 0), None);
+        let valid = safe_filetime(1_620_000_000, 500_000_000).unwrap();
+        assert_eq!(valid.unix_seconds(), 1_620_000_000);
+        assert_eq!(valid.nanoseconds(), 500_000_000);
     }
 }

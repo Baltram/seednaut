@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tar::{Archive, EntryType};
 
-use super::output::OutputFile;
+use super::output::{OutputFile, safe_filetime};
 use super::path::{FsProperties, PathMapper};
 
 /// Extracts a tar archive into a directory.
@@ -36,7 +36,7 @@ pub fn safe_extract_tar(
 
     let mut archive = Archive::new(reader);
 
-    let mut dir_mtimes: Vec<(PathBuf, u64)> = Vec::new();
+    let mut dir_mtimes: Vec<(PathBuf, FileTime)> = Vec::new();
     let mut mapper = PathMapper::with_fs(fs_props);
 
     for entry_result in archive.entries()? {
@@ -104,8 +104,12 @@ pub fn safe_extract_tar(
                 io::copy(&mut entry, &mut out).with_context(|| {
                     format!("Failed to extract tar entry to '{}'", dest_path.display())
                 })?;
-                let mtime = entry.header().mtime().ok().filter(|&t| t > 0);
-                out.commit(mtime.map(|t| FileTime::from_unix_time(t as i64, 0)))?;
+                let mtime = entry
+                    .header()
+                    .mtime()
+                    .ok()
+                    .and_then(|t| safe_filetime(t, 0));
+                out.commit_with_mtime(mtime, warn)?;
             }
             EntryType::Directory => {
                 let dest_path = match mapper.resolve_dir_components(clean_parts, out_dir) {
@@ -125,8 +129,11 @@ pub fn safe_extract_tar(
                 create_dir_with_mode(&dest_path, mode).with_context(|| {
                     format!("Failed to create directory '{}'", dest_path.display())
                 })?;
-                if let Ok(mtime) = entry.header().mtime()
-                    && mtime > 0
+                if let Some(mtime) = entry
+                    .header()
+                    .mtime()
+                    .ok()
+                    .and_then(|t| safe_filetime(t, 0))
                 {
                     dir_mtimes.push((dest_path, mtime));
                 }
@@ -206,8 +213,12 @@ pub fn safe_extract_tar(
     dir_mtimes.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
 
     for (dir_path, mtime) in dir_mtimes {
-        set_file_mtime(&dir_path, FileTime::from_unix_time(mtime as i64, 0))
-            .with_context(|| format!("Failed to set mtime on '{}'", dir_path.display()))?;
+        if let Err(e) = set_file_mtime(&dir_path, mtime) {
+            warn(&format!(
+                "Warning: Failed to set mtime on '{}': {e}",
+                dir_path.display()
+            ));
+        }
     }
 
     Ok(())
@@ -769,5 +780,35 @@ mod tests {
             fs::read(out_dir.join("leaf (2)").join("under.txt")).unwrap(),
             b"under-leaf"
         );
+    }
+
+    #[test]
+    fn test_safe_extract_tar_extreme_mtime_does_not_panic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("out");
+
+        let mut buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut buf);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(2);
+            hdr.set_mode(0o644);
+            hdr.set_entry_type(EntryType::Regular);
+            hdr.set_mtime(i64::MIN as u64);
+            builder
+                .append_data(&mut hdr, Path::new("apps/com.example/hi.txt"), &b"hi"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+
+        safe_extract_tar(
+            buf.as_slice(),
+            &out_dir,
+            "com.example",
+            FsProperties::platform_default(),
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(out_dir.join("hi.txt")).unwrap(), b"hi");
     }
 }

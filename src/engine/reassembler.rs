@@ -98,7 +98,7 @@ pub fn reassemble_apk(apk_meta: &ApkMeta, fetcher: &AppChunkFetcher, out_dir: &P
         let mut file = OutputFile::create(&out_path)?;
         reassemble_data(chunk_ids, fetcher, &mut file)
             .with_context(|| format!("Failed to reassemble APK split '{}'", split.name))?;
-        file.commit(None)?;
+        file.commit()?;
     }
 
     Ok(())
