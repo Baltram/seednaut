@@ -11,6 +11,8 @@ const FILE_BACKUP_VERSION: u8 = 0;
 const TINK_HEADER_LEN: usize = 1 + 32 + 7;
 /// Every Tink stream has at least one segment, which carries a 16-byte tag.
 const TINK_TAG_LEN: usize = 16;
+/// Ciphertext segment size for `AES256_GCM_HKDF_1MB`.
+const TINK_SEGMENT_SIZE: usize = 1024 * 1024;
 
 /// Specifies the type of a repository file to guide the decryption process.
 /// This determines the expected version, associated data, and whether decompression is needed.
@@ -85,13 +87,16 @@ pub enum DecryptError {
 /// an error on a later read means the key is correct and the file is damaged.
 fn decrypt_stream(
     aead: &dyn tink_core::StreamingAead,
-    ciphertext: &[u8],
+    data: Vec<u8>,
+    offset: usize,
     associated_data: &[u8],
 ) -> Result<Vec<u8>, DecryptError> {
+    let ciphertext = &data[offset..];
+    let ciphertext_len = ciphertext.len();
     // Checks a wrong key cannot fail, so failing them proves damage. The
     // length check also catches streams cut off right after the header,
     // which Tink would otherwise accept as empty plaintext.
-    if ciphertext.len() < TINK_HEADER_LEN + TINK_TAG_LEN {
+    if ciphertext_len < TINK_HEADER_LEN + TINK_TAG_LEN {
         return Err(DecryptError::Malformed(
             "file is too short to be encrypted data".to_string(),
         ));
@@ -102,11 +107,13 @@ fn decrypt_stream(
         ));
     }
 
+    let mut cursor = Cursor::new(data);
+    cursor.set_position(offset as u64);
     let mut reader = aead
-        .new_decrypting_reader(Box::new(Cursor::new(ciphertext.to_vec())), associated_data)
+        .new_decrypting_reader(Box::new(cursor), associated_data)
         .map_err(|_| DecryptError::Authentication)?;
 
-    let mut plaintext = Vec::with_capacity(ciphertext.len());
+    let mut plaintext = Vec::with_capacity(ciphertext_len);
     let mut buf = vec![0u8; 64 * 1024];
     let mut first_read = true;
     loop {
@@ -120,6 +127,16 @@ fn decrypt_stream(
             Err(_) => return Err(DecryptError::LaterSegment),
         }
     }
+
+    // Workaround for tink-streaming-aead 0.3.0 (fixed upstream in tink-go v2.8.0):
+    // streams truncated to `m * 1 MiB + 1` bytes end cleanly on the 1-byte
+    // lookahead without authenticating a final segment. Tails of 1..16 bytes are
+    // impossible in valid streams (a full final segment has tail == 0).
+    let tail = ciphertext_len % TINK_SEGMENT_SIZE;
+    if ciphertext_len > TINK_SEGMENT_SIZE && (1..TINK_TAG_LEN).contains(&tail) {
+        return Err(DecryptError::LaterSegment);
+    }
+
     Ok(plaintext)
 }
 
@@ -145,8 +162,8 @@ pub fn decrypt_and_decompress(
     }
 
     // The first byte is the version, the rest is ciphertext.
-    let (version, ciphertext) = encrypted_bytes
-        .split_first()
+    let version = *encrypted_bytes
+        .first()
         .ok_or_else(|| DecryptError::Malformed("file is empty".to_string()))?;
 
     let unsupported = |kind: &str, supported: u8| {
@@ -157,15 +174,15 @@ pub fn decrypt_and_decompress(
 
     // Construct associated data. The structure depends on the file type.
     let associated_data = {
-        let mut ad = vec![*version];
+        let mut ad = vec![version];
         match file_type {
             RepoFileType::AppSnapshot | RepoFileType::AppChunk => {
-                if *version != APP_BACKUP_VERSION {
+                if version != APP_BACKUP_VERSION {
                     return Err(unsupported("app backup", APP_BACKUP_VERSION));
                 }
             }
             RepoFileType::FileSnapshot { timestamp } => {
-                if *version != FILE_BACKUP_VERSION {
+                if version != FILE_BACKUP_VERSION {
                     return Err(unsupported("file snapshot", FILE_BACKUP_VERSION));
                 }
                 // Type byte: 0x01 for snapshots, 0x00 for chunks.
@@ -173,7 +190,7 @@ pub fn decrypt_and_decompress(
                 ad.extend_from_slice(&timestamp.to_be_bytes());
             }
             RepoFileType::FileChunk { chunk_id } => {
-                if *version != FILE_BACKUP_VERSION {
+                if version != FILE_BACKUP_VERSION {
                     return Err(unsupported("file chunk", FILE_BACKUP_VERSION));
                 }
                 ad.push(0x00);
@@ -183,7 +200,7 @@ pub fn decrypt_and_decompress(
         ad
     };
 
-    let decrypted = decrypt_stream(aead, ciphertext, &associated_data)?;
+    let decrypted = decrypt_stream(aead, encrypted_bytes, 1, &associated_data)?;
 
     if !file_type.is_compressed() {
         // File data is not compressed.
@@ -251,7 +268,7 @@ mod tests {
 
     fn decrypt(key: [u8; 32], ciphertext: &[u8]) -> Result<Vec<u8>, DecryptError> {
         let aead = create_streaming_aead(key).unwrap();
-        decrypt_stream(&*aead, ciphertext, AD)
+        decrypt_stream(&*aead, ciphertext.to_vec(), 0, AD)
     }
 
     /// Plaintext spanning three 1 MB segments.
@@ -309,6 +326,35 @@ mod tests {
             decrypt([1; 32], &ciphertext[..one_and_a_half_segments]),
             Err(DecryptError::LaterSegment)
         ));
+    }
+
+    #[test]
+    fn segment_boundary_plus_one_truncation_is_later_segment_error() {
+        let ciphertext = encrypt([1; 32], &large_plaintext());
+        let truncated = &ciphertext[..TINK_SEGMENT_SIZE + 1];
+        assert!(matches!(
+            decrypt([1; 32], truncated),
+            Err(DecryptError::LaterSegment)
+        ));
+        assert!(matches!(
+            decrypt([2; 32], truncated),
+            Err(DecryptError::Authentication)
+        ));
+        // Truncation at an exact multi-segment boundary must still fail auth.
+        assert!(matches!(
+            decrypt([1; 32], &ciphertext[..2 * TINK_SEGMENT_SIZE]),
+            Err(DecryptError::LaterSegment)
+        ));
+    }
+
+    #[test]
+    fn decrypts_exact_two_segment_boundary_stream() {
+        let plaintext_len = (TINK_SEGMENT_SIZE - TINK_HEADER_LEN - TINK_TAG_LEN)
+            + (TINK_SEGMENT_SIZE - TINK_TAG_LEN);
+        let plaintext: Vec<u8> = (0..plaintext_len).map(|i| (i % 251) as u8).collect();
+        let ciphertext = encrypt([1; 32], &plaintext);
+        assert_eq!(ciphertext.len(), 2 * TINK_SEGMENT_SIZE);
+        assert_eq!(decrypt([1; 32], &ciphertext).unwrap(), plaintext);
     }
 
     #[test]

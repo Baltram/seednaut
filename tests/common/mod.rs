@@ -700,13 +700,20 @@ impl std::fmt::Debug for RunResult {
 /// Runs `seednaut <args>` with `mnemonic` piped to stdin (the non-interactive
 /// path used by scripts and scheduled jobs).
 pub fn run(args: &[&std::ffi::OsStr], mnemonic: &str) -> RunResult {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_seednaut"))
-        .args(args)
+    run_in_dir(args, mnemonic, None)
+}
+
+/// Like [`run`], optionally setting the child's working directory.
+pub fn run_in_dir(args: &[&std::ffi::OsStr], mnemonic: &str, cwd: Option<&Path>) -> RunResult {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_seednaut"));
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("failed to start seednaut");
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd.spawn().expect("failed to start seednaut");
     child
         .stdin
         .take()

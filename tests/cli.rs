@@ -1422,3 +1422,21 @@ fn non_utf8_path_argument_does_not_panic() {
     assert_eq!(r.code, Some(1), "{r:?}");
     assert!(r.stderr.contains("interactive terminal"), "{r:?}");
 }
+
+#[test]
+fn verify_succeeds_from_inside_repo_dir_with_relative_paths() {
+    use std::ffi::OsStr;
+
+    let fx = Fixture::standard();
+    let repo_dir = fx.app_snapshot.parent().unwrap();
+    let snapshot_name = fx.app_snapshot.file_name().unwrap();
+
+    for target in [snapshot_name, OsStr::new(".")] {
+        let r = run_in_dir(&[OsStr::new("verify"), target], MNEMONIC, Some(repo_dir));
+        assert!(r.success(), "target={target:?}: {r:?}");
+        assert!(
+            r.stdout.contains("Verification successful"),
+            "target={target:?}: {r:?}"
+        );
+    }
+}

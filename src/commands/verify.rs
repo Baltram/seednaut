@@ -222,11 +222,13 @@ where
     let mut failed_items = 0;
     for (item, item_keys) in items.iter().zip(&keys) {
         let mut seen = HashSet::new();
+        let mut seen_errors = HashSet::new();
         let errors: Vec<&str> = match &item.chunks {
             Err(msg) => vec![msg.as_str()],
             Ok(_) => item_keys
                 .iter()
                 .filter_map(|(_, key)| match key {
+                    Err(msg) if !seen_errors.insert(msg.as_str()) => None,
                     Err(msg) => Some(msg.as_str()),
                     Ok(key) if !seen.insert(key) => None,
                     Ok(key) => chunk_results[key].as_ref().err().map(String::as_str),

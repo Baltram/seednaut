@@ -6,6 +6,7 @@ use prost::Message;
 use regex::Regex;
 use std::ffi::OsStr;
 use std::fmt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -155,11 +156,26 @@ pub fn discover_snapshots(
         let Some(parent_dir) = path.parent() else {
             continue;
         };
-        let Some(parent_dir_name) = parent_dir
+        let repo_path = parent_dir.to_path_buf();
+
+        let parent_name = parent_dir
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty())
-        else {
+            .map(str::to_string)
+            .filter(|name| app_repo_regex.is_match(name) || file_repo_regex.is_match(name))
+            .or_else(|| {
+                (parent_dir.file_name().is_none() || parent_dir == input_path || path == input_path)
+                    .then(|| fs::canonicalize(path).ok())
+                    .flatten()
+                    .and_then(|c| {
+                        c.parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string)
+                    })
+            });
+        let Some(parent_dir_name) = parent_name.as_deref() else {
             continue;
         };
 
@@ -176,7 +192,7 @@ pub fn discover_snapshots(
                                 timestamp: snapshot.token,
                                 name: snapshot.name.clone(),
                                 snapshot_path: path.to_path_buf(),
-                                repo_path: parent_dir.to_path_buf(),
+                                repo_path,
                                 raw_snapshot: RawSnapshot::App(snapshot),
                             };
                             found_snapshots.push(info);
@@ -199,10 +215,10 @@ pub fn discover_snapshots(
                             let info = SnapshotInfo {
                                 index: 0,
                                 // File snapshots use `time_start` as the backup timestamp.
-                                timestamp: snapshot.time_start as u64,
+                                timestamp: u64::try_from(snapshot.time_start).unwrap_or(0),
                                 name: snapshot.name.clone(),
                                 snapshot_path: path.to_path_buf(),
-                                repo_path: parent_dir.to_path_buf(),
+                                repo_path,
                                 raw_snapshot: RawSnapshot::File(snapshot),
                             };
                             found_snapshots.push(info);
@@ -215,8 +231,12 @@ pub fn discover_snapshots(
         }
     }
 
-    // Most recent first.
-    found_snapshots.sort_by_key(|s| std::cmp::Reverse(s.timestamp));
+    // Most recent first, tie-breaking by path for deterministic indices.
+    found_snapshots.sort_by(|a, b| {
+        b.timestamp
+            .cmp(&a.timestamp)
+            .then_with(|| a.snapshot_path.cmp(&b.snapshot_path))
+    });
 
     for (i, s) in found_snapshots.iter_mut().enumerate() {
         s.index = (i + 1) as u32;
