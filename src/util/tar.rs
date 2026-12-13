@@ -233,11 +233,17 @@ fn create_dir_with_mode(path: &Path, mode: u32) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, mode);
+    let builder = {
+        let mut b = fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, mode);
+        b
+    };
     #[cfg(not(unix))]
-    let _ = mode;
+    let builder = {
+        let _ = mode;
+        fs::DirBuilder::new()
+    };
     match builder.create(path) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
         result => result,

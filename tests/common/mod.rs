@@ -714,12 +714,15 @@ pub fn run_in_dir(args: &[&std::ffi::OsStr], mnemonic: &str, cwd: Option<&Path>)
         cmd.current_dir(dir);
     }
     let mut child = cmd.spawn().expect("failed to start seednaut");
-    child
+    if let Err(e) = child
         .stdin
         .take()
         .unwrap()
         .write_all(format!("{mnemonic}\n").as_bytes())
-        .unwrap();
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        panic!("failed to write mnemonic to stdin: {e}");
+    }
     let Output {
         status,
         stdout,
