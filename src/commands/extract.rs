@@ -85,7 +85,14 @@ pub fn extract_snapshots(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
     let snapshots_to_process = ctx.select_snapshots(&args.selector.snapshots)?;
     let match_pattern = validate_extract_args(args)?;
 
-    fs::create_dir_all(&args.out_dir).with_context(|| {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&args.out_dir).with_context(|| {
         format!(
             "Failed to create output directory '{}'",
             args.out_dir.display()

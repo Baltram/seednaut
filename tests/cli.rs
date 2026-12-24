@@ -437,6 +437,34 @@ fn verify_counts_further_bad_chunks_of_an_item() {
 // ── extract ─────────────────────────────────────────────────────────────────
 
 #[test]
+#[cfg(unix)]
+fn extract_creates_private_directories_and_preserves_existing_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::standard();
+    let parent = fx.out_dir("parent");
+    let new = parent.join("new");
+    let existing = fx.out_dir("existing");
+    fs::create_dir(&existing).unwrap();
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o750)).unwrap();
+
+    for out in [&new, &existing] {
+        let r = run_cmd(
+            "extract",
+            &fx.root,
+            &["--out", out.to_str().unwrap()],
+            MNEMONIC,
+        );
+        assert!(r.success(), "{r:?}");
+    }
+
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&parent), 0o700);
+    assert_eq!(mode(&new), 0o700);
+    assert_eq!(mode(&existing), 0o750);
+}
+
+#[test]
 fn extract_writes_raw_app_data() {
     let fx = Fixture::standard();
     let out = fx.out_dir("out");
