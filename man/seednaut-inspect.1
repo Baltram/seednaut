@@ -4,10 +4,13 @@
 .SH NAME
 seednaut\-inspect \- Inspect the contents of snapshots (packages, files)
 .SH SYNOPSIS
-\fBseednaut inspect\fR <\fIPATH\fR> [\fISNAPSHOTS\fR] 
+\fBseednaut inspect\fR [\fB\-\-raw\-json\fR] <\fIPATH\fR> [\fISNAPSHOTS\fR]
 .SH DESCRIPTION
 Inspect the contents of snapshots (packages, files)
 .SH OPTIONS
+.TP
+\fB\-\-raw\-json\fR
+Print the complete snapshot metadata as JSON.
 .TP
 <\fIPATH\fR>
 The input path (snapshot file or directory)

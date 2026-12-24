@@ -84,12 +84,38 @@ fn write_inspect_output(snapshots: &[&SnapshotInfo], out: &mut impl Write) -> io
     out.flush()
 }
 
-/// Inspects the given snapshots, listing their contained apps or files.
-pub fn inspect_snapshots(ctx: &AppContext, selector: &SnapshotSelector) -> Result<()> {
+fn write_raw_json(snapshots: &[&SnapshotInfo], out: &mut impl Write) -> io::Result<()> {
+    writeln!(out, "[")?;
+    for (i, snapshot) in snapshots.iter().enumerate() {
+        if i > 0 {
+            writeln!(out, ",")?;
+        }
+        let json = match &snapshot.raw_snapshot {
+            RawSnapshot::App(app) => crate::util::proto::serialize_app_snapshot(app),
+            RawSnapshot::File(file) => crate::util::proto::serialize_file_snapshot(file),
+        }
+        .map_err(io::Error::other)?;
+        write!(out, "{json}")?;
+    }
+    writeln!(out, "\n]")?;
+    out.flush()
+}
+
+/// List snapshot contents or print the selected snapshots as a JSON array.
+pub fn inspect_snapshots(
+    ctx: &AppContext,
+    selector: &SnapshotSelector,
+    raw_json: bool,
+) -> Result<()> {
     let snapshots_to_inspect: Vec<&SnapshotInfo> = ctx.select_snapshots(&selector.snapshots)?;
     let mut out = BufWriter::new(io::stdout().lock());
 
-    match write_inspect_output(&snapshots_to_inspect, &mut out) {
+    let result = if raw_json {
+        write_raw_json(&snapshots_to_inspect, &mut out)
+    } else {
+        write_inspect_output(&snapshots_to_inspect, &mut out)
+    };
+    match result {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         Err(e) => Err(e.into()),

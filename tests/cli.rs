@@ -211,6 +211,21 @@ fn inspect_shows_packages_and_files() {
 }
 
 #[test]
+fn inspect_raw_json_returns_selected_snapshots_as_an_array() {
+    let fx = Fixture::standard();
+    let inspect = |args: &[&str]| {
+        let r = run_cmd("inspect", &fx.root, args, MNEMONIC);
+        assert!(r.success(), "{r:?}");
+        serde_json::from_str::<Vec<serde_json::Value>>(&r.stdout).unwrap()
+    };
+    let all = inspect(&["--raw-json"]);
+    assert_eq!(all.len(), 2);
+    assert!(all[0]["apps"][KV_PACKAGE].is_object());
+    assert_eq!(all[1]["mediaFiles"][0]["name"], "IMG_0001.jpg");
+    assert_eq!(inspect(&["2", "--raw-json"]), all[1..]);
+}
+
+#[test]
 fn inspect_selected_snapshot_only() {
     let fx = Fixture::standard();
     let r = run_cmd("inspect", &fx.root, &["2"], MNEMONIC);
@@ -478,7 +493,6 @@ fn extract_writes_raw_app_data() {
     assert!(r.stdout.contains("Extraction complete."), "{r:?}");
 
     let apps = find_subdir(&out, "1_apps_");
-    assert!(apps.join("_seedvault_snapshot.json").is_file());
 
     let kv = apps.join(KV_PACKAGE);
     assert_file_eq(&kv.join(format!("{KV_PACKAGE}.db")), &fx.kv_db);
@@ -503,7 +517,6 @@ fn extract_writes_files_with_mtimes() {
     assert!(r.success(), "{r:?}");
 
     let files = find_subdir(&out, "2_files_");
-    assert!(files.join("_seedvault_snapshot.json").is_file());
     for file in &fx.files {
         let path = files.join(native(file.relative_path));
         assert_file_eq(&path, &file.content);

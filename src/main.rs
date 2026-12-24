@@ -64,7 +64,7 @@ fn regex_filter_validator(
 fn run_command_mode(cli: Cli) -> Result<()> {
     let input_path = match &cli.command {
         Command::List(args) => args.selector.path.clone(),
-        Command::Inspect(s) => s.path.clone(),
+        Command::Inspect(s) => s.selector.path.clone(),
         Command::Verify(s) => s.path.clone(),
         Command::Extract(args) => {
             validate_extract_args(args)?;
@@ -76,7 +76,7 @@ fn run_command_mode(cli: Cli) -> Result<()> {
 
     match cli.command {
         Command::List(args) => list_snapshots(&context, &args),
-        Command::Inspect(selector) => inspect_snapshots(&context, &selector),
+        Command::Inspect(args) => inspect_snapshots(&context, &args.selector, args.raw_json),
         Command::Verify(selector) => verify_snapshots(&context, &selector),
         Command::Extract(args) => extract_snapshots(&context, &args),
     }
@@ -148,7 +148,7 @@ fn run_interactive_mode(initial_path: Option<PathBuf>) -> Result<()> {
                     continue;
                 };
                 action_ran = true;
-                inspect_snapshots(&context, &selector)
+                inspect_snapshots(&context, &selector, false)
             }
             "Verify snapshot(s)" => {
                 let Some(selector) = prompt_for_snapshot_selection(&context, "verify")? else {

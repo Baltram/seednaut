@@ -35,7 +35,7 @@ pub enum Command {
     List(ListArgs),
     /// Inspect the contents of snapshots (packages, files)
     #[command(arg_required_else_help = true)]
-    Inspect(SnapshotSelector),
+    Inspect(InspectArgs),
     /// Verify the integrity of all chunks in snapshots
     ///
     /// Exits with a non-zero status if any chunk is missing or corrupted. When
@@ -71,6 +71,17 @@ pub struct ListArgs {
     /// Print referenced repository files instead of snapshots, one per line
     #[arg(long)]
     pub referenced: bool,
+}
+
+/// Arguments for the 'inspect' command.
+#[derive(Args, Debug, Clone)]
+pub struct InspectArgs {
+    #[command(flatten)]
+    pub selector: SnapshotSelector,
+
+    /// Print the complete snapshot metadata as JSON.
+    #[arg(long, verbatim_doc_comment)]
+    pub raw_json: bool,
 }
 
 /// Arguments for the 'extract' command.

@@ -250,9 +250,6 @@ fn extract_app_snapshot(
     }
 
     fs::create_dir_all(snapshot_out_dir)?;
-    let json_path = snapshot_out_dir.join("_seedvault_snapshot.json");
-    let snapshot_json = crate::util::proto::serialize_app_snapshot(snapshot)?;
-    output::write(&json_path, snapshot_json.as_bytes())?;
 
     let blobs = Arc::new(snapshot.blobs.clone());
     let repo_path = s_info.repo_path.clone();
@@ -492,9 +489,6 @@ fn extract_file_snapshot(
     }
 
     fs::create_dir_all(snapshot_out_dir)?;
-    let json_path = snapshot_out_dir.join("_seedvault_snapshot.json");
-    let snapshot_json = crate::util::proto::serialize_file_snapshot(snapshot)?;
-    output::write(&json_path, snapshot_json.as_bytes())?;
 
     let file_count = all_files.len();
 
