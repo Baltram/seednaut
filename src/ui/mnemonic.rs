@@ -70,6 +70,8 @@ pub fn get_mnemonic() -> Result<Mnemonic> {
             );
         }
 
+        const HELP: &str =
+            "Paste or type the phrase, separated by spaces. Ctrl+R to show/hide words.";
         // Reserve enough rows so line wrapping or a validation error will not
         // scroll the screen while typing, then save the cursor position. On
         // Ctrl+C or an unexpected prompt error we restore and clear from there
@@ -92,9 +94,11 @@ pub fn get_mnemonic() -> Result<Mnemonic> {
             } else {
                 usize::from(raw_cols)
             };
-            let reserve =
-                (52_usize.div_ceil(cols) + 220_usize.div_ceil(cols) + 50_usize.div_ceil(cols) + 1)
-                    .min(rows.saturating_sub(1));
+            let reserve = (52_usize.div_ceil(cols)
+                + 220_usize.div_ceil(cols)
+                + (HELP.len() + 5).div_ceil(cols)
+                + 1)
+            .min(rows.saturating_sub(1));
             let mut err = stderr();
             if reserve > 0 {
                 let _ = write!(err, "{}\x1b[{reserve}A", "\n".repeat(reserve));
@@ -110,10 +114,11 @@ pub fn get_mnemonic() -> Result<Mnemonic> {
             }
         };
         match Password::new("Enter your 12-word Seedvault mnemonic phrase:")
-            .with_display_mode(PasswordDisplayMode::Full)
+            .with_display_mode(PasswordDisplayMode::Masked)
+            .with_display_toggle_enabled()
             .without_confirmation()
             .with_validator(mnemonic_validator)
-            .with_help_message("Paste or type the phrase, separated by spaces.")
+            .with_help_message(HELP)
             .prompt()
         {
             Ok(s) => s,
